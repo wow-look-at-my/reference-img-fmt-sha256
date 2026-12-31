@@ -41,7 +41,7 @@ test_codec_san: test_codec.cpp $(HEADERS) $(CORE)
 	$(CXX) $(SANFLAGS) $(INCLUDE) test_codec.cpp $(CORE) $(CODEC) -o $@ $(CODEC_LIBS)
 
 gen: gen.cpp $(HEADERS) $(CORE)
-	$(CXX) $(CXXFLAGS) $(INCLUDE) gen.cpp $(CORE) -o $@
+	$(CXX) $(CXXFLAGS) $(INCLUDE) gen.cpp $(CORE) $(CODEC) -o $@ $(CODEC_LIBS)
 
 clean:
 	rm -f test_core test_codec test_core_san test_codec_san gen

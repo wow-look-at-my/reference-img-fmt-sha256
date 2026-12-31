@@ -29,5 +29,10 @@ int main(int argc, char **argv) {
 	bool        ok = save(dir + "/example.imgpazer", fixture::write_example());
 	ok = save(dir + "/sample.imgpazer", fixture::write_sample(0)) && ok;
 	ok = save(dir + "/sample-stored.imgpazer", fixture::write_sample(binpazer::codec::Stored)) && ok;
+	// The bytes of these depend on the codec library. Other implementations decode them and never compare them.
+	imgpazer::Codecs codecs = imgpazer::binpazer_codecs();
+	ok = save(dir + "/cpp-deflate.imgpazer", fixture::write_sample(binpazer::codec::Deflate, codecs)) && ok;
+	ok = save(dir + "/cpp-zstd.imgpazer", fixture::write_sample(binpazer::codec::Zstd, codecs)) && ok;
+	ok = save(dir + "/cpp-lz4.imgpazer", fixture::write_sample(binpazer::codec::Lz4, codecs)) && ok;
 	return ok ? 0 : 1;
 }
