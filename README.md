@@ -32,6 +32,25 @@ It is lossless. It works on every sample type and width. A writer turns it on wh
 File size with zstd, with and without the filter:
 
 | Content, 1024 x 1024 | Raw KiB | zstd alone | predict + zstd | Smaller by |
+The filter does not win on every tile. Flat data and channels that change together can pack better as plain bytes. So the choice is per tile: with a codec, the writer encodes each tile both ways and keeps the smaller block. The result is never larger than the codec alone.
+
+A G-buffer of a ray-cast scene, in render target formats, with that per-tile choice:
+
+| G-buffer target, 1920 x 1080 | Raw KiB | zstd alone | filter + zstd | Smaller by | lz4 alone | filter + lz4 |
+|---|---:|---:|---:|---:|---:|---:|
+| albedo: RGBA unorm 8 | 8100 | 923 | 838 | 9% | 1734 | 1677 |
+| normal: RGB unorm 10, 2 unused | 8100 | 596 | 131 | 78% | 655 | 256 |
+| normal, octahedral: RG snorm 16 | 8100 | 614 | 204 | 67% | 661 | 295 |
+| depth: float 32 | 8100 | 529 | 210 | 60% | 683 | 268 |
+| material: roughness, metal unorm 8 | 4050 | 705 | 471 | 33% | 1220 | 824 |
+| motion: RG float 16 | 8100 | 132 | 98 | 26% | 224 | 191 |
+| object id: uint 16 | 4050 | 9 | 7 | 25% | 32 | 26 |
+| lighting: R11 G11 B10 ufloat | 8100 | 1048 | 931 | 11% | 1796 | 1757 |
+| **all** | 56700 | 4561 | 2893 | 37% | 7007 | 5297 |
+
+Content with noise in it, as a camera or a path tracer gives:
+
+| Content, 1024 x 1024 | Raw KiB | zstd alone | filter + zstd | Smaller by |
 |---|---:|---:|---:|---:|
 | color: RGBA unorm 8 | 4096 | 2632 | 1219 | 54% |
 | radiance: RGB float 16 | 6144 | 5133 | 2541 | 50% |
@@ -55,6 +74,24 @@ The same content with each codec, and the speed of the C++ library on one core (
 lz4 behind the filter gives a smaller file than zstd alone. Tiles are independent. A program can filter and compress them on several threads.
 
 The content is synthetic: smooth structure, edges and noise from `cpp/content.hpp`. `make -C cpp bench` prints both tables. Speeds are for one core and depend on the machine: read them as a ratio. Flat data such as an id map or a mask is tiny with or without the filter. The codec alone does a little better there, so such a layer can set `filter = Filter::None`.
+| object id: uint 20 | 2560 | 20 | 20 | 0% |
+| mask: uint 1 | 128 | 13 | 13 | 0% |
+| packed: RGB unorm 10, A uint 2 | 4096 | 3826 | 1402 | 63% |
+| sensor: unorm 12 | 1536 | 1495 | 687 | 54% |
+| mixed planar: float 16, unorm 4, uint 20 | 5120 | 1768 | 770 | 56% |
+| **all** | 33920 | 24035 | 12383 | 48% |
+
+The noisy content again with each codec, and the speed of the C++ library on one core (`-O3 -march=native`, a 2.1 GHz Xeon):
+
+| Codec | Alone KiB | With filter KiB | Write MiB/s alone | Write MiB/s filter | Read MiB/s alone | Read MiB/s filter |
+|---|---:|---:|---:|---:|---:|---:|
+| zstd | 24035 | 12383 | 312 | 114 | 804 | 176 |
+| lz4 | 28315 | 16305 | 1078 | 201 | 3155 | 183 |
+| deflate | 23041 | 12155 | 28 | 12 | 177 | 126 |
+
+lz4 behind the filter gives a smaller file than zstd alone. The write speed includes both encodings of each tile. A layer that sets `filter = Filter::Predict` skips the comparison and writes at about the speed of the codec. Tiles are independent. A program can filter and compress them on several threads.
+
+By code in this repository: `cpp/gbuffer.hpp` renders the G-buffer and `cpp/content.hpp` makes the noisy content, both data sets are made. Neither is a capture from a real renderer. `make -C cpp bench` prints the tables. Speeds depend on the machine: read them as a ratio.
 
 ## Implementations
 
@@ -103,6 +140,7 @@ double red = to_double(r.image().layers[0].channels[0], g.get(data.data(), 0, x,
 ```cpp
 WriterOptions opt;
 opt.codec = binpazer::codec::Zstd;            // the predict filter comes with it
+opt.codec = binpazer::codec::Zstd;            // each tile takes the filter when it helps
 opt.codecs = binpazer_codecs();
 Writer w(file.writer(), img, opt, file.seeker());
 ```
@@ -134,6 +172,7 @@ A shader reads tiles that have no Compression Envelope. It reports any other til
 
 ```go
 opt := &imgpazer.WriterOptions{Codec: binpazer.CodecZstd}  // the predict filter comes with it
+opt := &imgpazer.WriterOptions{Codec: binpazer.CodecZstd}  // each tile takes the filter when it helps
 w, _ := imgpazer.NewWriter(f, img, opt)          // f is an io.Writer, and an io.Seeker when it can be
 w.WriteLayer(0, pixels, true)
 w.Finish()
