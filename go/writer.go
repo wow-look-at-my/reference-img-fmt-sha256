@@ -191,6 +191,9 @@ func (w *Writer) WriteLayer(layer int, data []byte, sparse bool) error {
 	if uint64(len(data)) != whole.Size() {
 		return invalid("the layer data has %d bytes and needs %d", len(data), whole.Size())
 	}
+	if len(data) == 0 {
+		return nil // an empty layer can still claim billions of tile rows
+	}
 	for ty := uint32(0); ty < l.TilesY(); ty++ {
 		for tx := uint32(0); tx < l.TilesX(); tx++ {
 			if w.TileOffset(layer, tx, ty) != 0 {

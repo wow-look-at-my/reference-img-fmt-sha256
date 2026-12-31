@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"unicode/utf8"
+
+	"github.com/wow-look-at-my/go-containers/set"
 )
 
 func malformed(format string, args ...any) error {
@@ -87,7 +89,7 @@ func (d *directoryParser) attributes(off, count uint32, what string) ([]Attribut
 		return nil, err
 	}
 	out := make([]Attribute, count)
-	seen := nameSet{}
+	seen := set.New[string]()
 	for i := range out {
 		a := &out[i]
 		r := uint64(off) + uint64(i)*d.attributeStride
@@ -95,7 +97,7 @@ func (d *directoryParser) attributes(off, count uint32, what string) ([]Attribut
 		if a.Name, err = d.name(d.u32(r), what); err != nil {
 			return nil, err
 		}
-		if !seen.add(a.Name) {
+		if !seen.Add(a.Name) {
 			return nil, malformed("%s: an attribute name repeats", what)
 		}
 		a.Type = d.u32(r + 4)
@@ -125,7 +127,7 @@ func (d *directoryParser) channels(off, count uint32) ([]Channel, error) {
 		return nil, err
 	}
 	out := make([]Channel, count)
-	names := nameSet{}
+	names := set.New[string]()
 	for i := range out {
 		c := &out[i]
 		r := uint64(off) + uint64(i)*d.channelStride
@@ -146,7 +148,7 @@ func (d *directoryParser) channels(off, count uint32) ([]Channel, error) {
 		if c.Fill&^BitMask(uint(c.Bits)) != 0 {
 			return nil, malformed("channel: fill has bits above the width")
 		}
-		if !names.add(c.Name) {
+		if !names.Add(c.Name) {
 			return nil, malformed("a channel name repeats")
 		}
 	}
@@ -170,12 +172,12 @@ func (d *directoryParser) tileTable(off uint32, count uint64) ([]uint64, error) 
 	return out, nil
 }
 
-func (d *directoryParser) layer(r uint64, l *Layer, names nameSet) ([]uint64, error) {
+func (d *directoryParser) layer(r uint64, l *Layer, names *set.Set[string]) ([]uint64, error) {
 	var err error
 	if l.Name, err = d.name(d.u32(r), "layer"); err != nil {
 		return nil, err
 	}
-	if !names.add(l.Name) {
+	if !names.Add(l.Name) {
 		return nil, malformed("a layer name repeats")
 	}
 	l.Planar = d.u32(r+4)&1 != 0
@@ -225,9 +227,9 @@ func (d *directoryParser) parse() (*Image, [][]uint64, error) {
 	}
 	img.Layers = make([]Layer, count)
 	tiles := make([][]uint64, count)
-	names := nameSet{}
+	names := set.New[string]()
 	for i := range img.Layers {
-		if tiles[i], err = d.layer(uint64(at)+uint64(i)*d.layerStride, &img.Layers[i], names); err != nil {
+		if tiles[i], err = d.layer(uint64(at)+uint64(i)*d.layerStride, &img.Layers[i], &names); err != nil {
 			return nil, nil, err
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -230,6 +231,24 @@ func TestReaderRecoversFromAnInputError(t *testing.T) {
 	require.NoError(t, err)
 	img := sampleImage()
 	assert.Equal(t, layerData(&img, 0), got)
+}
+
+// A layer with no columns has no tile, whatever its height claims.
+func TestEmptyLayerWithManyRows(t *testing.T) {
+	img := Image{Layers: []Layer{{
+		Name: "rows", Height: 0xFFFFFFFF, TileWidth: 1, TileHeight: 1,
+		Channels: []Channel{{Name: "v", Type: UInt, Bits: 8}},
+	}}}
+	f := &memFile{}
+	w, err := NewWriter(f, img, nil)
+	require.NoError(t, err)
+	start := time.Now()
+	require.NoError(t, w.WriteLayer(0, nil, false))
+	require.NoError(t, w.Finish())
+	got, err := mustOpen(t, f.bytes).ReadLayer(0)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	assert.Less(t, time.Since(start), time.Second)
 }
 
 func TestMaxAlloc(t *testing.T) {

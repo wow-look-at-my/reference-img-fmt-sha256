@@ -25,7 +25,7 @@ const (
 
 // ReaderOptions tunes a Reader.
 type ReaderOptions struct {
-	// MaxAlloc is the largest buffer that the reader allocates for file data.
+	// MaxAlloc is the largest buffer that the reader allocates for file data. A codec adds its own working memory to that.
 	MaxAlloc int64
 }
 
@@ -221,6 +221,9 @@ func (r *Reader) ReadLayer(layer int) ([]byte, error) {
 		return nil, fmt.Errorf("%w: the layer has %d bytes", ErrLimit, whole.Size())
 	}
 	out := make([]byte, whole.Size())
+	if len(out) == 0 {
+		return out, nil // an empty layer can still claim billions of tile rows
+	}
 	for ty := uint32(0); ty < l.TilesY(); ty++ {
 		for tx := uint32(0); tx < l.TilesX(); tx++ {
 			tile, err := r.ReadTile(layer, tx, ty)
