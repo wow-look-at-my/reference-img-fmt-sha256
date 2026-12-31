@@ -20,7 +20,7 @@ jobs:
   go:
     runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: wow-look-at-my/go-toolchain@lkgb
         with:
           working-directory: go
@@ -32,7 +32,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Codec libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev libzstd-dev liblz4-dev
       - name: C++ tests
@@ -47,7 +47,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Mesa, EGL and glslang
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri glslang-tools
       - name: GPU tests
