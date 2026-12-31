@@ -14,7 +14,7 @@ import (
 const DefaultMaxAlloc int64 = 1 << 30
 
 const (
-	blockHeaderSize   = 8
+	blockHeaderSize = 8
 
 	// Type ids are short integers, so no conformant Block Type Table holds more entries.
 	maxTypeEntries = 65536
