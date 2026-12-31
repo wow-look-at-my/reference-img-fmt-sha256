@@ -111,6 +111,9 @@ func TestPatchedDirectories(t *testing.T) {
 		{"channel count outside", put32(layer+32, 60000), ErrFormat},
 		{"tile table not aligned", put32(layer+40, 4), ErrFormat},
 		{"tile table outside", put32(layer+16, 0xFFFFFFFF), ErrFormat},
+		{"unknown filter", put32(layer+52, 2), ErrFormat},
+		{"far unknown filter", put32(layer+52, 0xFFFFFFFF), ErrFormat},
+		{"predict filter", put32(layer+52, 1), nil},
 		{"unknown sample type", put16(channel+4, 7), ErrFormat},
 		{"zero width", put16(channel+6, 0), ErrFormat},
 		{"large width", put16(channel+6, 65), ErrFormat},
@@ -171,7 +174,6 @@ func TestIgnoredFields(t *testing.T) {
 	r := mustOpen(t, patchedFile(t, func(d []byte) []byte {
 		put32(4, 0xFFFFFFFF)(d)
 		put32(smallLayer+4, 0xFFFFFFFE)(d)
-		put32(smallLayer+52, 7)(d)
 		put32(smallChannel+8, 0xFFFFFFFE)(d)
 		put16(smallChannel+4, uint16(Pad))(d)
 		return put64(smallChannel+16, 0x55)(d)

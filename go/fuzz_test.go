@@ -4,11 +4,11 @@ package imgpazer
 
 import (
 	"bytes"
-	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	binpazer "github.com/wow-look-at-my/bin-file-fmt/go"
 )
 
 const smallAlloc = 1 << 16
@@ -30,33 +30,35 @@ func readAll(data []byte) ([][]byte, error) {
 	return layers, err
 }
 
-// Every prefix that cuts a tile or the directory is an error. The Block Index and
-// the footer are only recommended, so a cut at a block boundary after the
-// directory leaves a whole image behind. The C++ reader accepts the same prefixes.
+// damageOptions gives plain tiles and predict-filtered tiles, each with and without a CRC.
+var damageOptions = []WriterOptions{
+	{NoCRC: true},
+	{NoCRC: false},
+	{NoCRC: true, Codec: binpazer.CodecStored},
+	{NoCRC: false, Codec: binpazer.CodecStored},
+}
+
+// The header holds the file length, so every proper prefix is an error.
 func TestTruncation(t *testing.T) {
-	for _, noCRC := range []bool{false, true} {
+	for _, opt := range damageOptions {
 		f := &memFile{}
-		writeSampleTo(t, f, &WriterOptions{NoCRC: noCRC})
-		good := f.bytes
-		want, err := readAll(good)
+		writeSampleTo(t, f, &opt, FilterAuto)
+		_, err := readAll(f.bytes)
 		require.NoError(t, err)
-		index := int(binary.LittleEndian.Uint64(good[len(good)-16:]))
-		var accepted []int
-		for n := range good {
-			got, err := readAll(good[:n])
-			if err == nil {
-				accepted = append(accepted, n)
-				require.Equal(t, want, got)
-			}
+		for n := range f.bytes {
+			_, err := readAll(f.bytes[:n])
+			require.Error(t, err, "cut at %d", n)
 		}
-		assert.Equal(t, []int{index, len(good) - 16, len(good) - 8}, accepted)
+		_, err = readAll(append(bytes.Clone(f.bytes), 0))
+		require.ErrorIs(t, err, ErrFormat, "a byte follows the file")
 	}
 }
 
 func TestBitFlips(t *testing.T) {
-	for _, noCRC := range []bool{false, true} {
+	for _, opt := range damageOptions {
+		noCRC := opt.NoCRC
 		f := &memFile{}
-		writeSampleTo(t, f, &WriterOptions{NoCRC: noCRC})
+		writeSampleTo(t, f, &opt, FilterAuto)
 		rng := testRand{6}
 		survived := 0
 		for round := 0; round < 6000; round++ {
@@ -75,7 +77,7 @@ func TestBitFlips(t *testing.T) {
 
 func FuzzReader(f *testing.F) {
 	for _, name := range []string{
-		"example.imgpazer", "sample.imgpazer", "sample-stored.imgpazer",
+		"example.imgpazer", "sample.imgpazer", "sample-stored.imgpazer", "sample-predict.imgpazer",
 		"cpp-deflate.imgpazer", "cpp-zstd.imgpazer", "cpp-lz4.imgpazer",
 	} {
 		data := readFixture(f, name)

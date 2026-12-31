@@ -5,6 +5,7 @@ package imgpazer
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 
 	binpazer "github.com/wow-look-at-my/bin-file-fmt/go"
@@ -129,6 +130,28 @@ func (a Attribute) I64s() []int64 {
 
 func (a Attribute) F64s() []float64 { return fromWords(a.Value, math.Float64frombits) }
 
+// Filter says how the tile data of a layer is rewritten before the codec.
+type Filter uint32
+
+const (
+	// FilterAuto lets NewWriter select: predict when the tiles get a codec, none when they do not.
+	FilterAuto Filter = iota
+	FilterNone
+	FilterPredict
+)
+
+func (f Filter) String() string {
+	switch f {
+	case FilterAuto:
+		return "auto"
+	case FilterNone:
+		return "none"
+	case FilterPredict:
+		return "predict"
+	}
+	return fmt.Sprintf("filter %d", uint32(f))
+}
+
 // Layer is a named grid of pixels at a position on the canvas.
 type Layer struct {
 	Name          string
@@ -137,6 +160,7 @@ type Layer struct {
 	// A zero tile size means that the layer is not tiled.
 	TileWidth, TileHeight uint32
 	Planar                bool
+	Filter                Filter
 	Channels              []Channel
 	Attributes            []Attribute
 }

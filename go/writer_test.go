@@ -47,6 +47,11 @@ func TestWriterRefusesBadImages(t *testing.T) {
 		"attribute length": func(img *Image) {
 			img.Layers[0].Attributes = []Attribute{{Name: "k", Type: AttrF64, Value: []byte{1, 2, 3}}}
 		},
+		"unknown filter": func(img *Image) { img.Layers[0].Filter = FilterPredict + 1 },
+		"large filtered tile": func(img *Image) { // the predictor bytes put it over the limit
+			l := &img.Layers[0]
+			l.Width, l.Height, l.TileWidth, l.TileHeight = 1, 0x80000000, 0, 0
+		},
 		"large tile": func(img *Image) {
 			l := &img.Layers[0]
 			l.Width, l.Height, l.TileWidth, l.TileHeight = 0x10000, 0x10000, 0, 0
@@ -153,7 +158,7 @@ func TestWriterPassesOutputErrors(t *testing.T) {
 
 // The writer takes a copy, so a later change to the caller's image does not reach the file.
 func TestWriterCopiesTheImage(t *testing.T) {
-	img := sampleImage()
+	img := sampleImage(FilterNone)
 	f := &memFile{}
 	w, err := NewWriter(f, img, &WriterOptions{WriterGUID: TileGUID, WriterName: "other"})
 	require.NoError(t, err)
@@ -162,7 +167,7 @@ func TestWriterCopiesTheImage(t *testing.T) {
 	img.Layers[0].Channels[0].Name = "changed"
 	img.Attributes[0].Value[0] = 'X'
 	require.NoError(t, w.Finish())
-	want := sampleImage()
+	want := sampleImage(FilterNone)
 	requireSameImage(t, &want, mustOpen(t, f.bytes).Image())
 
 	c, err := binpazer.NewReader(&memReader{data: f.bytes})

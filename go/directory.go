@@ -104,6 +104,7 @@ func (d *directoryBuilder) layer(record uint64, l *Layer, at layerRegions, tiles
 	d.u32(record+40, uint32(at.tiles))
 	d.u32(record+44, uint32(len(l.Attributes)))
 	d.u32(record+48, arrayOffset(at.attributes, len(l.Attributes)))
+	d.u32(record+52, flag(l.Filter == FilterPredict))
 	for i := range l.Channels {
 		c := &l.Channels[i]
 		cr := at.channels + uint64(i)*channelRecordSize

@@ -190,6 +190,14 @@ func (d *directoryParser) layer(r uint64, l *Layer, names *set.Set[string]) ([]u
 	if l.TileWidth == 0 || l.TileHeight == 0 {
 		return nil, malformed("layer: a tile size is 0")
 	}
+	switch d.u32(r + 52) {
+	case 0:
+		l.Filter = FilterNone
+	case 1:
+		l.Filter = FilterPredict
+	default:
+		return nil, malformed("layer: the filter is not known")
+	}
 	if l.Channels, err = d.channels(d.u32(r+36), d.u32(r+32)); err != nil {
 		return nil, err
 	}

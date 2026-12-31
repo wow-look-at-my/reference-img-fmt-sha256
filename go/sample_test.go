@@ -31,9 +31,9 @@ func TestExample(t *testing.T) {
 	assert.Equal(t, []uint64{1, 0, 1, 1, 0, 1, 0, 0}, UnpackRaw(NewGrid(&img.Layers[0], 4, 2), data, 0))
 }
 
-func checkSample(t *testing.T, file []byte) {
+func checkSample(t *testing.T, file []byte, filter Filter) {
 	t.Helper()
-	want := sampleImage()
+	want := sampleImage(filter)
 	r := mustOpen(t, file)
 	img := r.Image()
 	requireSameImage(t, &want, img)
@@ -69,14 +69,19 @@ func checkSample(t *testing.T, file []byte) {
 }
 
 func TestSampleMatchesTheFixtures(t *testing.T) {
-	for name, codec := range map[string]uint16{
-		"sample.imgpazer":        0,
-		"sample-stored.imgpazer": binpazer.CodecStored,
+	for _, tc := range []struct {
+		name   string
+		codec  uint16
+		filter Filter
+	}{
+		{"sample.imgpazer", 0, FilterNone},
+		{"sample-stored.imgpazer", binpazer.CodecStored, FilterNone},
+		{"sample-predict.imgpazer", binpazer.CodecStored, FilterPredict},
 	} {
-		t.Run(name, func(t *testing.T) {
-			file := writeSample(t, codec)
-			require.True(t, bytes.Equal(readFixture(t, name), file), "the bytes differ from the fixture")
-			checkSample(t, file)
+		t.Run(tc.name, func(t *testing.T) {
+			file := writeSample(t, tc.codec, tc.filter)
+			require.True(t, bytes.Equal(readFixture(t, tc.name), file), "the bytes differ from the fixture")
+			checkSample(t, file, tc.filter)
 		})
 	}
 }
@@ -84,13 +89,13 @@ func TestSampleMatchesTheFixtures(t *testing.T) {
 // A writer that cannot seek leaves the file length unknown, and the file still reads.
 func TestSampleToAStream(t *testing.T) {
 	var plain bytes.Buffer
-	writeSampleTo(t, &plain, nil)
+	writeSampleTo(t, &plain, nil, FilterAuto)
 	require.Len(t, readFixture(t, "sample.imgpazer"), plain.Len())
-	checkSample(t, plain.Bytes())
+	checkSample(t, plain.Bytes(), FilterNone)
 
 	var packed bytes.Buffer
-	writeSampleTo(t, &packed, &WriterOptions{Codec: binpazer.CodecZstd})
-	checkSample(t, packed.Bytes())
+	writeSampleTo(t, &packed, &WriterOptions{Codec: binpazer.CodecZstd}, FilterAuto)
+	checkSample(t, packed.Bytes(), FilterPredict)
 	r, err := binpazer.NewReader(&packed)
 	require.NoError(t, err)
 	assert.Equal(t, uint16(binpazer.VersionMinorCompression), r.VersionMinor)
@@ -99,7 +104,7 @@ func TestSampleToAStream(t *testing.T) {
 
 func TestReadCppFixtures(t *testing.T) {
 	for _, name := range []string{"cpp-deflate.imgpazer", "cpp-zstd.imgpazer", "cpp-lz4.imgpazer"} {
-		t.Run(name, func(t *testing.T) { checkSample(t, readFixture(t, name)) })
+		t.Run(name, func(t *testing.T) { checkSample(t, readFixture(t, name), FilterPredict) })
 	}
 }
 
@@ -112,12 +117,12 @@ func TestGoCodecFixtures(t *testing.T) {
 		"go-lz4.imgpazer":     binpazer.CodecLZ4,
 	} {
 		t.Run(name, func(t *testing.T) {
-			file := writeSample(t, codec)
-			checkSample(t, file)
+			file := writeSample(t, codec, FilterPredict)
+			checkSample(t, file, FilterPredict)
 			if update {
 				require.NoError(t, os.WriteFile(fixturePath(name), file, 0o644))
 			}
-			checkSample(t, readFixture(t, name))
+			checkSample(t, readFixture(t, name), FilterPredict)
 		})
 	}
 }

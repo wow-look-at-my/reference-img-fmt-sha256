@@ -119,7 +119,7 @@ func NewReader(ra io.ReaderAt, size int64, opt *ReaderOptions) (*Reader, error) 
 	return r, nil
 }
 
-// directoryType returns the type id of the Image Directory. It checks that the
+// directoryType checks the container header and returns the type id of the Image Directory. It checks that the
 // Block Type Table lists both image types.
 func (r *Reader) directoryType() (uint16, error) {
 	if len(r.r.Types) > maxTypeEntries {
@@ -127,6 +127,10 @@ func (r *Reader) directoryType() (uint16, error) {
 	}
 	if r.r.Appendable() {
 		return 0, malformed("an imgpazer file is not appendable")
+	}
+	// A file that lost its end can still hold whole blocks, so the length in its header is the check.
+	if n := r.r.FileLength; n != binpazer.FileLengthUnknown && n != r.size {
+		return 0, malformed("the header gives a file length of %d bytes and the input has %d", n, r.size)
 	}
 	haveDirectory, haveTile := false, false
 	var id uint16
@@ -197,14 +201,23 @@ func (r *Reader) ReadTile(layer int, tx, ty uint32) ([]byte, error) {
 	}
 	l := &r.image.Layers[layer]
 	g := tileGrid(l, tx, ty)
-	if g.Size() > r.maxAlloc {
-		return nil, fmt.Errorf("%w: the tile has %d bytes", ErrLimit, g.Size())
+	stored := StoredSize(l, g)
+	if most := max(g.Size(), stored); most > r.maxAlloc {
+		return nil, fmt.Errorf("%w: the tile has %d bytes", ErrLimit, most)
 	}
 	at := r.TileOffset(layer, tx, ty)
 	if at == 0 {
 		return FillData(l, g), nil
 	}
-	return r.readBlock(at, g.Size())
+	data, err := r.readBlock(at, stored)
+	if err != nil || l.Filter != FilterPredict {
+		return data, err
+	}
+	out := make([]byte, g.Size())
+	if !PredictDecode(l, g, data, out) {
+		return nil, malformed("a tile has a predictor that SPEC.md does not list")
+	}
+	return out, nil
 }
 
 // ReadLayer returns the packed data of a whole layer. Absent tiles give their fill.

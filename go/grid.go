@@ -2,7 +2,10 @@
 
 package imgpazer
 
-import "math/bits"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // TooLarge is the size of a region that does not fit in an integer.
 const TooLarge = ^uint64(0)
@@ -96,6 +99,79 @@ func (g *Grid) Get(data []byte, c int, px, py uint32) uint64 {
 // Set stores the raw sample of a channel at a pixel.
 func (g *Grid) Set(data []byte, c int, px, py uint32, raw uint64) {
 	WriteBits(data, g.Position(c, px, py), uint(g.channels[c].bits), raw)
+}
+
+// wholeBytes reports whether every sample of a row from pos starts on a byte.
+func wholeBytes(pos, step uint64) bool { return (pos|step)&7 == 0 }
+
+// loadRow reads the raw samples of a channel from pixel x of a row.
+func (g *Grid) loadRow(data []byte, c int, x, y uint32, out []uint64) {
+	ch := &g.channels[c]
+	pos, step := g.Position(c, x, y), uint64(g.runs[ch.run].unitBits)
+	if wholeBytes(pos, step) {
+		p, stride := data[pos/8:], int(step/8)
+		switch ch.bits {
+		case 8:
+			for i := range out {
+				out[i] = uint64(p[i*stride])
+			}
+			return
+		case 16:
+			for i := range out {
+				out[i] = uint64(binary.LittleEndian.Uint16(p[i*stride:]))
+			}
+			return
+		case 32:
+			for i := range out {
+				out[i] = uint64(binary.LittleEndian.Uint32(p[i*stride:]))
+			}
+			return
+		case 64:
+			for i := range out {
+				out[i] = binary.LittleEndian.Uint64(p[i*stride:])
+			}
+			return
+		}
+	}
+	for i := range out {
+		out[i] = ReadBits(data, pos, uint(ch.bits))
+		pos += step
+	}
+}
+
+// storeRow stores the raw samples of a channel from pixel x of a row.
+func (g *Grid) storeRow(data []byte, c int, x, y uint32, in []uint64) {
+	ch := &g.channels[c]
+	pos, step := g.Position(c, x, y), uint64(g.runs[ch.run].unitBits)
+	if wholeBytes(pos, step) {
+		p, stride := data[pos/8:], int(step/8)
+		switch ch.bits {
+		case 8:
+			for i, v := range in {
+				p[i*stride] = byte(v)
+			}
+			return
+		case 16:
+			for i, v := range in {
+				binary.LittleEndian.PutUint16(p[i*stride:], uint16(v))
+			}
+			return
+		case 32:
+			for i, v := range in {
+				binary.LittleEndian.PutUint32(p[i*stride:], uint32(v))
+			}
+			return
+		case 64:
+			for i, v := range in {
+				binary.LittleEndian.PutUint64(p[i*stride:], v)
+			}
+			return
+		}
+	}
+	for _, v := range in {
+		WriteBits(data, pos, uint(ch.bits), v)
+		pos += step
+	}
 }
 
 // CopyRegion copies a rectangle between grids of the same layer.

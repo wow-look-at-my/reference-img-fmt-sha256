@@ -44,6 +44,7 @@ func randomLayer(rng *testRand, smallest uint32) Layer {
 		l.TileHeight = uint32(rng.below(9)) + 1
 	}
 	l.Planar = rng.below(2) == 1
+	l.Filter = FilterNone + Filter(rng.below(2))
 	count := int(rng.below(6)) + 1
 	for c := 0; c < count; c++ {
 		l.Channels = append(l.Channels, randomChannel(rng, c))

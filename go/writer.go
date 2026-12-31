@@ -50,6 +50,12 @@ func NewWriter(w io.Writer, img Image, opt *WriterOptions) (*Writer, error) {
 	for i := range out.image.Layers {
 		l := &out.image.Layers[i]
 		l.TileWidth, l.TileHeight = l.TileSize()
+		if l.Filter == FilterAuto {
+			l.Filter = FilterNone
+			if out.opt.Codec != 0 {
+				l.Filter = FilterPredict
+			}
+		}
 	}
 	if err := CheckImage(&out.image); err != nil {
 		return nil, err
@@ -80,7 +86,7 @@ func NewWriter(w io.Writer, img Image, opt *WriterOptions) (*Writer, error) {
 	return out, nil
 }
 
-// Image returns the image with each tile size made explicit. Do not change it.
+// Image returns the image with each tile size and filter made explicit. Do not change it.
 func (w *Writer) Image() *Image { return &w.image }
 
 // TileOffset returns the file offset of the block of a tile, or zero for a tile
@@ -136,8 +142,13 @@ func (w *Writer) WriteTile(layer int, tx, ty uint32, data []byte) error {
 	if *entry != 0 {
 		return invalid("the tile is already written")
 	}
-	if want := tileGrid(&w.image.Layers[layer], tx, ty).Size(); uint64(len(data)) != want {
-		return invalid("the tile data has %d bytes and needs %d", len(data), want)
+	l := &w.image.Layers[layer]
+	g := tileGrid(l, tx, ty)
+	if uint64(len(data)) != g.Size() {
+		return invalid("the tile data has %d bytes and needs %d", len(data), g.Size())
+	}
+	if l.Filter == FilterPredict {
+		data = PredictEncode(l, g, data)
 	}
 	var at uint64
 	if w.opt.Codec == 0 {
@@ -169,8 +180,10 @@ func (w *Writer) ShareTile(layer int, tx, ty uint32, fromLayer int, fromTx, from
 	if *from == 0 {
 		return invalid("the source tile is not written")
 	}
-	if tileGrid(&w.image.Layers[layer], tx, ty).Size() != tileGrid(&w.image.Layers[fromLayer], fromTx, fromTy).Size() {
-		return invalid("the two tiles have different data sizes")
+	to, src := &w.image.Layers[layer], &w.image.Layers[fromLayer]
+	a, b := tileGrid(to, tx, ty), tileGrid(src, fromTx, fromTy)
+	if to.Filter != src.Filter || a.Size() != b.Size() || StoredSize(to, a) != StoredSize(src, b) {
+		return invalid("the two tiles have different filters or data sizes")
 	}
 	*entry = *from
 	return nil
