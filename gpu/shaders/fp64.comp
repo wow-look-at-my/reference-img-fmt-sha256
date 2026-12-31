@@ -1,0 +1,43 @@
+// Test shader: the double conversions, for a target that has the double type. The harness adds the #version line.
+#ifdef VULKAN
+#extension GL_GOOGLE_include_directive : require
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) readonly buffer File {
+	uint words[];
+} file;
+
+// A few words for each pixel: the bits of the double value, then the raw sample made from that value.
+layout(std430, binding = 1) buffer Result {
+	uint words[];
+} result;
+
+layout(std140, binding = 2) uniform Params {
+	uint directory;
+	uint layer;
+	uint channel;
+	uint unused;
+} params;
+
+#define IPZ_WORD(i) file.words[i]
+#define IPZ_FP64
+#include "imgpazer.glsl"
+
+void main() {
+	IpzLayer L = ipz_layer(ipz_open(params.directory), params.layer);
+	IpzChannel C = ipz_channel(L, params.channel);
+	uvec2 p = gl_GlobalInvocationID.xy;
+	if (C.status != IPZ_OK || p.x >= L.size.x || p.y >= L.size.y) return;
+	uvec2 raw;
+	ipz_sample(L, C, ivec2(p), raw);
+	double value = ipz_to_double(C, raw);
+	uvec2 value_bits = unpackDouble2x32(value);
+	uvec2 back = ipz_from_double(C, value);
+	uint at = 4u * (p.y * L.size.x + p.x);
+	result.words[at] = value_bits.x;
+	result.words[at + 1u] = value_bits.y;
+	result.words[at + 2u] = back.x;
+	result.words[at + 3u] = back.y;
+}

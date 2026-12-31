@@ -1,0 +1,59 @@
+// Test shader: reads one channel of one layer of a file. The harness adds the #version line.
+#ifdef VULKAN
+#extension GL_GOOGLE_include_directive : require
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) readonly buffer File {
+	uint words[];
+} file;
+
+// Several words of header, then a few words for each pixel: status, raw low, raw high, float bits.
+layout(std430, binding = 1) buffer Result {
+	uint words[];
+} result;
+
+layout(std140, binding = 2) uniform Params {
+	uint directory;
+	uint layer;
+	uint channel;
+	uint unused;
+} params;
+
+#define IPZ_WORD(i) file.words[i]
+#include "imgpazer.glsl"
+
+void main() {
+	IpzImage img = ipz_open(params.directory);
+	IpzLayer L = ipz_layer(img, params.layer);
+	IpzChannel C = ipz_channel(L, params.channel);
+	uvec2 p = gl_GlobalInvocationID.xy;
+	if (p == uvec2(0u)) {
+		uvec2 outside;
+		result.words[0] = img.status;
+		result.words[1] = img.size.x;
+		result.words[2] = img.size.y;
+		result.words[3] = img.layer_count;
+		result.words[4] = L.status;
+		result.words[5] = L.size.x;
+		result.words[6] = L.size.y;
+		result.words[7] = uint(L.origin.x);
+		result.words[8] = uint(L.origin.y);
+		result.words[9] = L.channel_count;
+		result.words[10] = L.bits_per_pixel;
+		result.words[11] = C.status;
+		result.words[12] = C.type;
+		result.words[13] = C.bits;
+		result.words[14] = ipz_sample(L, C, ivec2(-1, 0), outside);
+		result.words[15] = uint(ipz_to_int(C, C.fill));
+	}
+	if (C.status != IPZ_OK || p.x >= L.size.x || p.y >= L.size.y) return;
+	uvec2 raw;
+	uint status = ipz_sample(L, C, ivec2(p), raw);
+	uint at = 16u + 4u * (p.y * L.size.x + p.x);
+	result.words[at] = status;
+	result.words[at + 1u] = raw.x;
+	result.words[at + 2u] = raw.y;
+	result.words[at + 3u] = floatBitsToUint(ipz_to_float(C, raw));
+}
