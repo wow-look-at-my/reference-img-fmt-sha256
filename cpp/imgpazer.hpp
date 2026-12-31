@@ -124,7 +124,7 @@ private:
 enum class Filter : uint32_t {
 	None    = 0,
 	Predict = 1,
-	// For a writer: with a codec, each tile takes the smaller of its two encodings. A file never holds this value.
+	// For a writer: with a codec, each tile takes the smaller of its encodings. A file never holds this value.
 	Auto = 0xFFFFFFFF,
 };
 
@@ -1561,7 +1561,7 @@ public:
 		Rect         r = tile_rect(l, tx, ty);
 		Grid         g(l, r.width, r.height);
 		Filter   used = tile_filter(layer, tx, ty);
-		// The predict filter holds three rows of words while it runs.
+		// The predict filter holds a few rows of words while it runs.
 		uint64_t rows = used == Filter::Predict ? uint64_t(r.width) * 24 : 0;
 		if (g.size() > opt_.max_alloc || stored_size(l, g, used) > opt_.max_alloc || rows > opt_.max_alloc)
 			return note(Status::Limit, "the tile is larger than max_alloc");
