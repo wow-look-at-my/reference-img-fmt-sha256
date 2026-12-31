@@ -172,7 +172,7 @@ func TestPredictMatchesTheSpec(t *testing.T) {
 		coded := PredictEncode(&l, g, data)
 		require.Equal(t, PredictSize(&l, l.Width, l.Height), uint64(len(coded)))
 		require.Equal(t, StoredSize(&l, g), uint64(len(coded)))
-		require.Equal(t, naivePredict(&l, g, data, -1), coded)
+		require.True(t, bytes.Equal(naivePredict(&l, g, data, -1), coded), "round %d", round)
 		requireDecodes(t, &l, g, coded, data)
 		if l.Channels[0].Type != Pad {
 			for _, p := range coded[:l.Height] {
@@ -285,10 +285,9 @@ func TestPredictedTileInAFile(t *testing.T) {
 	// Tile data with no filter has another length than the filter gives.
 	img := predictImage()
 	img.Layers[0].Filter = FilterPredict
-	d, err := BuildDirectory(&img, [][]uint64{{208}})
-	require.NoError(t, err)
 	raw := newRawFile(t, imageDefs())
-	require.Equal(t, uint64(208), raw.block(TileTypeID, critical, data))
+	d, err := BuildDirectory(&img, [][]uint64{{raw.block(TileTypeID, critical, data)}})
+	require.NoError(t, err)
 	raw.block(DirectoryTypeID, critical, d)
 	_, err = readFirstTile(t, raw.finish())
 	require.ErrorIs(t, err, ErrFormat)

@@ -75,6 +75,45 @@ func TestBitFlips(t *testing.T) {
 	}
 }
 
+// fuzzLayers covers each row path of the filter.
+func fuzzLayers() []Layer {
+	return []Layer{
+		{Width: 5, Height: 3, Channels: []Channel{{Type: UInt, Bits: 8}}},
+		{Width: 5, Height: 3, Channels: []Channel{{Type: SNorm, Bits: 13}, {Type: Pad, Bits: 3}}},
+		{Width: 3, Height: 4, Planar: true, Channels: []Channel{{Type: Float, Bits: 32}, {Type: UInt, Bits: 1}}},
+		{Width: 2, Height: 2, Channels: []Channel{{Type: SInt, Bits: 64}, {Type: UInt, Bits: 63}}},
+		{Width: 0, Height: 3, Channels: []Channel{{Type: UInt, Bits: 9}}},
+	}
+}
+
+func FuzzPredictDecode(f *testing.F) {
+	layers := fuzzLayers()
+	rng := testRand{7}
+	for i := range layers {
+		l := &layers[i]
+		g := NewGrid(l, l.Width, l.Height)
+		data := make([]byte, g.Size())
+		rng.fill(data)
+		coded := PredictEncode(l, g, data)
+		noise := make([]byte, len(coded))
+		rng.fill(noise)
+		noisy := append(bytes.Clone(coded[:l.Height]), noise[l.Height:]...)
+		for _, in := range [][]byte{coded, coded[:len(coded)-1], noise, noisy, make([]byte, len(coded))} {
+			f.Add(uint8(i), in)
+		}
+	}
+	f.Fuzz(func(t *testing.T, which uint8, in []byte) {
+		l := &layers[int(which)%len(layers)]
+		g := NewGrid(l, l.Width, l.Height)
+		out, back := make([]byte, g.Size()), make([]byte, g.Size())
+		if !PredictDecode(l, g, in, out) {
+			return
+		}
+		require.True(t, PredictDecode(l, g, PredictEncode(l, g, out), back))
+		require.Equal(t, out, back)
+	})
+}
+
 func FuzzReader(f *testing.F) {
 	for _, name := range []string{
 		"example.imgpazer", "sample.imgpazer", "sample-stored.imgpazer", "sample-predict.imgpazer",
