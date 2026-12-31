@@ -230,7 +230,7 @@ func TestFilesThatAreNotImages(t *testing.T) {
 	assert.ErrorIs(t, err, ErrVersion)
 
 	file = writeExample(t)
-	put16(72, 9)(file)
+	put16(80, 9)(file)
 	_, err = openBytes(file, nil)
 	assert.ErrorIs(t, err, ErrFormat, "the first block is not the Block Type Table")
 }
