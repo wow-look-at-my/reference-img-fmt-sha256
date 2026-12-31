@@ -141,9 +141,10 @@ inline std::vector<uint8_t> layer_data(const imgpazer::Image &img, size_t li) {
 }
 
 // Writes the sample file.
-inline std::vector<uint8_t> write_sample(uint16_t codec, imgpazer::Codecs codecs = {}) {
+inline std::vector<uint8_t> write_sample(uint16_t codec, imgpazer::Filter filter, imgpazer::Codecs codecs = {}) {
 	using namespace imgpazer;
-	Image         img = sample_image();
+	Image img = sample_image();
+	for (Layer &l : img.layers) l.filter = filter;
 	MemoryFile    file;
 	WriterOptions opt;
 	opt.codec = codec;

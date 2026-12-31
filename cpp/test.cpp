@@ -30,7 +30,8 @@ bool same_image(const Image &a, const Image &b) {
 	for (size_t i = 0; i < a.layers.size(); ++i) {
 		const Layer &x = a.layers[i], &y = b.layers[i];
 		if (x.name != y.name || x.x != y.x || x.y != y.y || x.width != y.width || x.height != y.height) return false;
-		if (tile_width(x) != tile_width(y) || tile_height(x) != tile_height(y) || x.planar != y.planar) return false;
+		if (tile_width(x) != tile_width(y) || tile_height(x) != tile_height(y) || x.planar != y.planar || x.filter != y.filter)
+			return false;
 		if (x.channels.size() != y.channels.size() || !same_attrs(x.attributes, y.attributes)) return false;
 		for (size_t c = 0; c < x.channels.size(); ++c) {
 			const Channel &p = x.channels[c], &q = y.channels[c];
@@ -106,6 +107,7 @@ Layer random_layer(Rng &rng, bool allow_empty) {
 		l.tile_height = uint32_t(rng.below(9)) + 1;
 	}
 	l.planar = rng.below(2) == 1;
+	l.filter = Filter(rng.below(2));
 	size_t nc = size_t(rng.below(6)) + 1;
 	for (size_t c = 0; c < nc; ++c) {
 		Channel ch;
@@ -355,8 +357,9 @@ void test_example(const std::string &dir) {
 		for (uint32_t x = 0; x < 4; ++x) CHECK_EQ(g.get(data.data(), 0, x, y), uint64_t(want[y][x]));
 }
 
-void check_sample(const std::vector<uint8_t> &file, const ReaderOptions &opt = {}) {
-	Image  want = fixture::sample_image();
+void check_sample(const std::vector<uint8_t> &file, Filter filter, const ReaderOptions &opt = {}) {
+	Image want = fixture::sample_image();
+	for (Layer &l : want.layers) l.filter = filter;
 	Reader r(file.data(), file.size(), opt);
 	CHECK(r.ok());
 	if (!r.ok()) {
@@ -386,13 +389,17 @@ void check_sample(const std::vector<uint8_t> &file, const ReaderOptions &opt = {
 }
 
 void test_sample(const std::string &dir) {
-	std::vector<uint8_t> plain = fixture::write_sample(0);
-	std::vector<uint8_t> stored = fixture::write_sample(binpazer::codec::Stored);
+	std::vector<uint8_t> plain = fixture::write_sample(0, Filter::None);
+	std::vector<uint8_t> stored = fixture::write_sample(binpazer::codec::Stored, Filter::None);
+	std::vector<uint8_t> predicted = fixture::write_sample(binpazer::codec::Stored, Filter::Predict);
 	CHECK(!plain.empty());
 	CHECK(plain == read_file(dir + "/sample.imgpazer"));
 	CHECK(stored == read_file(dir + "/sample-stored.imgpazer"));
-	check_sample(plain);
-	check_sample(stored);
+	CHECK(predicted == read_file(dir + "/sample-predict.imgpazer"));
+	CHECK(predicted != stored);
+	check_sample(plain, Filter::None);
+	check_sample(stored, Filter::None);
+	check_sample(predicted, Filter::Predict);
 
 	// The input can be a pair of callbacks with no known size.
 	size_t pos = 0;
@@ -423,7 +430,7 @@ void test_sample(const std::string &dir) {
 	CHECK(w.share_tile(fixture::kAliasLayer, 0, 0, fixture::kMaskLayer, 0, 0) == Status::Ok);
 	CHECK(w.finish() == Status::Ok);
 	CHECK_EQ(stream.bytes.size(), plain.size());
-	check_sample(stream.bytes);
+	check_sample(stream.bytes, Filter::None);
 }
 
 void test_random_round_trips() {
@@ -722,6 +729,8 @@ void test_reader_errors() {
 	CHECK(open_status(patched([&](auto &d) { u32at(d, layer + 32, 60000); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { u32at(d, layer + 40, 4); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { u32at(d, layer + 16, 0xFFFFFFFF); })) == Status::Format);
+	CHECK(open_status(patched([&](auto &d) { u32at(d, layer + 52, 2); })) == Status::Format);
+	CHECK(open_status(patched([&](auto &d) { u32at(d, layer + 52, 1); })) == Status::Ok);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u16(d, chan + 4, 7); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u16(d, chan + 6, 0); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u16(d, chan + 6, 65); })) == Status::Format);
@@ -892,6 +901,212 @@ void test_reader_errors() {
 	}
 }
 
+// The predict filter, written again from SPEC.md with no short path. `force` selects a predictor, or the lowest cost.
+std::vector<uint8_t> naive_predict(const Layer &l, const Grid &g, const uint8_t *data, int force) {
+	uint32_t             w = g.width(), h = g.height();
+	std::vector<uint8_t> out;
+	for (size_t ci = 0; ci < l.channels.size(); ++ci) {
+		const Channel &ch = l.channels[ci];
+		if (ch.type == SampleType::Pad) continue;
+		unsigned              n = ch.bits, full = n / 8, rem = n % 8;
+		uint64_t              mask = bit_mask(n), top = uint64_t(1) << (n - 1);
+		std::vector<uint64_t> key(size_t(w) * h);
+		for (uint32_t y = 0; y < h; ++y) {
+			for (uint32_t x = 0; x < w; ++x) {
+				uint64_t raw = g.get(data, ci, x, y);
+				if (ch.type == SampleType::Float) raw = (raw & top) ? (raw ^ mask) : (raw | top);
+				if (ch.type == SampleType::SInt || ch.type == SampleType::SNorm) raw ^= top;
+				key[size_t(y) * w + x] = raw;
+			}
+		}
+		auto coded_with = [&](int p) {
+			std::vector<uint64_t> coded(key.size());
+			for (uint32_t y = 0; y < h; ++y) {
+				for (uint32_t x = 0; x < w; ++x) {
+					uint64_t a = 0, b = 0, c = 0;
+					if (y == 0 && x > 0) a = b = c = key[x - 1];
+					if (y > 0 && x == 0) a = b = c = key[size_t(y - 1) * w];
+					if (y > 0 && x > 0) {
+						a = key[size_t(y) * w + x - 1];
+						b = key[size_t(y - 1) * w + x];
+						c = key[size_t(y - 1) * w + x - 1];
+					}
+					uint64_t pred = 0;
+					if (p == 1) pred = a;
+					if (p == 2) pred = b;
+					if (p == 3) {
+						if (c >= std::max(a, b))
+							pred = std::min(a, b);
+						else if (c <= std::min(a, b))
+							pred = std::max(a, b);
+						else
+							pred = (a + b - c) & mask;
+					}
+					int64_t s = sign_extend((key[size_t(y) * w + x] - pred) & mask, n);
+					coded[size_t(y) * w + x] = (s >= 0 ? uint64_t(s) * 2 : (uint64_t(0) - uint64_t(s)) * 2 - 1) & mask;
+				}
+			}
+			return coded;
+		};
+		int best = force;
+		if (best < 0) {
+			uint64_t best_cost = ~uint64_t(0);
+			for (int p = 0; p < 4; ++p) {
+				uint64_t cost = 0;
+				for (uint64_t v : coded_with(p))
+					for (; v; v >>= 1) ++cost;
+				if (cost < best_cost) {
+					best_cost = cost;
+					best = p;
+				}
+			}
+		}
+		std::vector<uint64_t> coded = coded_with(best);
+		out.push_back(uint8_t(best));
+		for (unsigned k = 0; k < full; ++k)
+			for (uint64_t v : coded) out.push_back(uint8_t(v >> (8 * k)));
+		if (rem) {
+			size_t row_bytes = (size_t(w) * rem + 7) / 8;
+			for (uint32_t y = 0; y < h; ++y) {
+				std::vector<uint8_t> row(row_bytes);
+				for (uint32_t x = 0; x < w; ++x)
+					for (unsigned i = 0; i < rem; ++i)
+						if ((coded[size_t(y) * w + x] >> (8 * full + i)) & 1) row[(x * rem + i) / 8] |= uint8_t(1u << ((x * rem + i) % 8));
+				out.insert(out.end(), row.begin(), row.end());
+			}
+		}
+	}
+	return out;
+}
+
+void test_predict() {
+	// The key of a sample grows with its value.
+	Channel f32{"", SampleType::Float, 32, false, 0}, s9{"", SampleType::SInt, 9, false, 0};
+	const double ascending[] = {-INFINITY, -1e30, -2.5, -1.0, -1e-30, -0.0, 0.0, 1e-30, 1.0, 2.5, 1e30, INFINITY};
+	for (size_t i = 0; i + 1 < sizeof ascending / sizeof ascending[0]; ++i) {
+		uint64_t lo = detail::order_key(f32.type, 32, from_double(f32, ascending[i]));
+		uint64_t hi = detail::order_key(f32.type, 32, from_double(f32, ascending[i + 1]));
+		CHECK(lo < hi);
+		CHECK_EQ(detail::order_raw(f32.type, 32, lo), from_double(f32, ascending[i]));
+	}
+	for (int v = -256; v < 255; ++v) {
+		uint64_t lo = detail::order_key(s9.type, 9, from_double(s9, v)), hi = detail::order_key(s9.type, 9, from_double(s9, v + 1));
+		CHECK(lo < hi);
+		CHECK_EQ(detail::order_raw(s9.type, 9, lo), from_double(s9, v));
+	}
+
+	// The filter equals the naive one for each kind of content, and each predictor decodes.
+	Rng  rng{5};
+	bool chosen[4] = {false, false, false, false};
+	for (int round = 0; round < 240; ++round) {
+		Layer l = random_layer(rng, false);
+		l.filter = Filter::Predict;
+		Grid                 g(l, l.width, l.height);
+		std::vector<uint8_t> data(size_t(g.size()));
+		int                  mode = round % 4;
+		for (uint32_t y = 0; y < l.height; ++y) {
+			for (uint32_t x = 0; x < l.width; ++x) {
+				for (size_t c = 0; c < l.channels.size(); ++c) {
+					const Channel &ch = l.channels[c];
+					if (ch.type == SampleType::Pad) continue;
+					// Noise, then a ramp along each axis, then a plane with a step in it.
+					uint64_t v = rng.next();
+					if (mode == 1) v = uint64_t(x) * 3 + (y * 7919u) % 5;
+					if (mode == 2) v = uint64_t(y) * 5 + (x * 104729u) % 3;
+					if (mode == 3) v = uint64_t(x) * 2 + uint64_t(y) * 3 + (x > l.width / 2 ? 40 : 0);
+					g.set(data.data(), c, x, y, v & bit_mask(ch.bits));
+				}
+			}
+		}
+		std::vector<uint8_t> enc = predict_encode(l, g, data.data());
+		CHECK_EQ(enc.size(), predict_size(l, l.width, l.height));
+		if (enc != naive_predict(l, g, data.data(), -1)) {
+			CHECK(!"predict_encode differs from the naive filter");
+			return;
+		}
+		if (!enc.empty() && enc[0] < 4) chosen[enc[0]] = true;
+		for (int p = 0; p < 4; ++p) {
+			std::vector<uint8_t> forced = naive_predict(l, g, data.data(), p), back(data.size());
+			if (!predict_decode(l, g, forced.data(), forced.size(), back.data()) || back != data) {
+				CHECK(!"predict_decode does not invert a predictor");
+				return;
+			}
+		}
+		std::vector<uint8_t> back(data.size());
+		CHECK(!predict_decode(l, g, enc.data(), enc.size() - 1, back.data()));
+		if (!enc.empty()) {
+			enc[0] = 4;
+			CHECK(!predict_decode(l, g, enc.data(), enc.size(), back.data()));
+		}
+	}
+	CHECK(chosen[0] && chosen[1] && chosen[2] && chosen[3]);
+
+	// A file with a predictor outside the list is refused at the tile, and a wrong filtered length too.
+	Image img;
+	Layer l;
+	l.name = "p";
+	l.width = 4;
+	l.height = 3;
+	l.channels = {{"v", SampleType::UInt, 12, false, 0}, {"", SampleType::Pad, 4, false, 0}};
+	img.layers = {l};
+	MemoryFile    f;
+	WriterOptions opt;
+	opt.crc = false;
+	opt.codec = binpazer::codec::Stored;
+	Writer               w(f.writer(), img, opt, f.seeker());
+	std::vector<uint8_t> data(size_t(Grid(l, 4, 3).size()), 0xFF);
+	CHECK(w.image().layers[0].filter == Filter::Predict);
+	CHECK(w.write_layer(0, data.data(), data.size()) == Status::Ok);
+	CHECK(w.finish() == Status::Ok);
+	{
+		Reader               r(f.bytes.data(), f.bytes.size());
+		std::vector<uint8_t> got;
+		CHECK(r.read_layer(0, got) == Status::Ok);
+		for (size_t i = 0; i < got.size(); i += 2) CHECK(got[i] == 0xFF && got[i + 1] == 0x0F);
+		std::vector<uint8_t> bad = f.bytes;
+		bad[size_t(r.tile_offset(0, 0, 0)) + 8 + 16] = 9;
+		Reader broken(bad.data(), bad.size());
+		CHECK(broken.read_layer(0, got) == Status::Format);
+	}
+
+	// Auto gives no filter when the tiles get no codec, and a layer can ask for one all the same.
+	Image two = img;
+	two.layers.push_back(l);
+	two.layers[1].name = "q";
+	two.layers[1].filter = Filter::Predict;
+	MemoryFile g2;
+	Writer     w2(g2.writer(), two, {}, g2.seeker());
+	CHECK(w2.image().layers[0].filter == Filter::None);
+	CHECK(w2.image().layers[1].filter == Filter::Predict);
+	CHECK(w2.write_layer(0, data.data(), data.size()) == Status::Ok);
+	CHECK(w2.write_layer(1, data.data(), data.size()) == Status::Ok);
+	CHECK(w2.share_tile(1, 0, 0, 0, 0, 0) == Status::Invalid);
+	CHECK(w2.finish() == Status::Ok);
+	Reader               r2(g2.bytes.data(), g2.bytes.size());
+	std::vector<uint8_t> plain, filtered;
+	CHECK(r2.read_layer(0, plain) == Status::Ok);
+	CHECK(r2.read_layer(1, filtered) == Status::Ok);
+	CHECK(plain == data);
+	CHECK(filtered.size() == data.size() && filtered[0] == 0xFF && filtered[1] == 0x0F);
+
+	// A layer with no pixels and a huge extent costs no time.
+	Image thin;
+	Layer t;
+	t.name = "thin";
+	t.height = 0xFFFFFFFFu;
+	t.tile_height = 1;
+	t.channels = {{"v", SampleType::UInt, 8, false, 0}};
+	thin.layers = {t};
+	MemoryFile tf;
+	Writer     tw(tf.writer(), thin, {}, tf.seeker());
+	CHECK(tw.write_layer(0, nullptr, 0) == Status::Ok);
+	CHECK(tw.finish() == Status::Ok);
+	Reader               tr(tf.bytes.data(), tf.bytes.size());
+	std::vector<uint8_t> none;
+	CHECK(tr.read_layer(0, none) == Status::Ok);
+	CHECK(none.empty());
+}
+
 // No prefix of a file and no single damaged byte makes the reader read out of bounds. The sanitizer build proves it.
 void test_damage() {
 	for (int crc = 0; crc < 2; ++crc) {
@@ -899,6 +1114,8 @@ void test_damage() {
 		MemoryFile    file;
 		WriterOptions opt;
 		opt.crc = crc == 1;
+		// The second round has the predict filter in a `stored` envelope.
+		opt.codec = crc == 1 ? uint16_t(binpazer::codec::Stored) : uint16_t(0);
 		Writer w(file.writer(), img, opt, file.seeker());
 		for (size_t li = 0; li + 1 < img.layers.size(); ++li) {
 			std::vector<uint8_t> d = fixture::layer_data(img, li);
@@ -917,7 +1134,7 @@ void test_damage() {
 			return all;
 		};
 		CHECK(read_all(good));
-		for (size_t n = 0; n < good.size(); n += (n < 600 ? 1 : 7)) {
+		for (size_t n = 0; n < good.size(); ++n) {
 			std::vector<uint8_t> cut(good.begin(), good.begin() + n);
 			if (read_all(cut)) {
 				CHECK(!"a truncated file read without an error");
@@ -949,6 +1166,7 @@ int main(int argc, char **argv) {
 	test_random_round_trips();
 	test_writer_errors();
 	test_reader_errors();
+	test_predict();
 	test_damage();
 	return finish_tests("imgpazer core");
 }

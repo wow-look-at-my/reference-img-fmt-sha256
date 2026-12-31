@@ -120,6 +120,14 @@ private:
 	}
 };
 
+// How the tile data of a layer is rewritten before the codec. See SPEC.md, "Tile filters".
+enum class Filter : uint32_t {
+	None    = 0,
+	Predict = 1,
+	// For a writer: Predict when the tiles get a codec, None when they do not. A file never holds this value.
+	Auto = 0xFFFFFFFF,
+};
+
 struct Layer {
 	std::string name;
 	int32_t     x = 0;
@@ -130,6 +138,7 @@ struct Layer {
 	uint32_t               tile_width = 0;
 	uint32_t               tile_height = 0;
 	bool                   planar = false;
+	Filter                 filter = Filter::Auto;
 	std::vector<Channel>   channels;
 	std::vector<Attribute> attributes;
 };
@@ -300,7 +309,53 @@ public:
 		write_bits(data, position(channel, px, py), chans_[channel].bits, raw);
 	}
 
+	// Reads the raw samples of one row of one channel. A sample of whole bytes on a byte boundary takes a short path.
+	void load_row(const uint8_t *data, size_t channel, uint32_t py, uint64_t *out) const {
+		const Chan &c = chans_[channel];
+		uint64_t    pos = position(channel, 0, py);
+		uint32_t    step = runs_[c.run].unit_bits;
+		if (((pos | step) & 7) == 0) {
+			const uint8_t *p = data + (pos >> 3);
+			size_t         stride = step / 8;
+			switch (c.bits) {
+			case 8:
+				for (uint32_t x = 0; x < width_; ++x, p += stride) out[x] = p[0];
+				return;
+			case 16:
+				for (uint32_t x = 0; x < width_; ++x, p += stride) out[x] = uint64_t(p[0]) | (uint64_t(p[1]) << 8);
+				return;
+			case 32:
+				for (uint32_t x = 0; x < width_; ++x, p += stride) out[x] = detail_get_u32(p);
+				return;
+			case 64:
+				for (uint32_t x = 0; x < width_; ++x, p += stride)
+					out[x] = uint64_t(detail_get_u32(p)) | (uint64_t(detail_get_u32(p + 4)) << 32);
+				return;
+			default:
+				break;
+			}
+		}
+		for (uint32_t x = 0; x < width_; ++x, pos += step) out[x] = read_bits(data, pos, c.bits);
+	}
+
+	void store_row(uint8_t *data, size_t channel, uint32_t py, const uint64_t *in) const {
+		const Chan &c = chans_[channel];
+		uint64_t    pos = position(channel, 0, py);
+		uint32_t    step = runs_[c.run].unit_bits;
+		if (((pos | step) & 7) == 0 && (c.bits == 8 || c.bits == 16 || c.bits == 32 || c.bits == 64)) {
+			uint8_t *p = data + (pos >> 3);
+			size_t   stride = step / 8, bytes = c.bits / 8;
+			for (uint32_t x = 0; x < width_; ++x, p += stride)
+				for (size_t i = 0; i < bytes; ++i) p[i] = uint8_t(in[x] >> (8 * i));
+			return;
+		}
+		for (uint32_t x = 0; x < width_; ++x, pos += step) write_bits(data, pos, c.bits, in[x]);
+	}
+
 private:
+	static uint32_t detail_get_u32(const uint8_t *p) {
+		return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+	}
 	struct Chan {
 		uint32_t run;
 		uint32_t shift;
@@ -340,6 +395,184 @@ inline std::vector<uint8_t> fill_data(const Layer &layer, const Grid &grid) {
 		for (uint32_t y = 1; y < grid.height(); ++y)
 			std::memcpy(out.data() + r.start + uint64_t(y) * r.row_bytes, out.data() + r.start, size_t(r.row_bytes));
 	return out;
+}
+
+// ---- Tile filters ----
+
+namespace detail {
+inline unsigned bit_length(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+	return v ? 64u - unsigned(__builtin_clzll(v)) : 0u;
+#else
+	unsigned n = 0;
+	for (; v; v >>= 1) ++n;
+	return n;
+#endif
+}
+
+// Maps a raw sample to an integer that grows with the value of the sample.
+inline uint64_t order_key(SampleType type, unsigned n, uint64_t raw) {
+	uint64_t top = uint64_t(1) << (n - 1);
+	if (type == SampleType::Float) return (raw & top) ? (~raw & bit_mask(n)) : (raw | top);
+	if (type == SampleType::SInt || type == SampleType::SNorm) return raw ^ top;
+	return raw;
+}
+
+inline uint64_t order_raw(SampleType type, unsigned n, uint64_t key) {
+	uint64_t top = uint64_t(1) << (n - 1);
+	if (type == SampleType::Float) return (key & top) ? (key ^ top) : (~key & bit_mask(n));
+	if (type == SampleType::SInt || type == SampleType::SNorm) return key ^ top;
+	return key;
+}
+
+inline constexpr unsigned kPredictors = 4;
+
+inline uint64_t predict(unsigned predictor, uint64_t a, uint64_t b, uint64_t c, uint64_t mask) {
+	switch (predictor) {
+	case 1:
+		return a;
+	case 2:
+		return b;
+	case 3: {
+		uint64_t lo = std::min(a, b), hi = std::max(a, b);
+		if (c >= hi) return lo;
+		if (c <= lo) return hi;
+		return (a + b - c) & mask;
+	}
+	default:
+		return 0;
+	}
+}
+
+inline uint64_t zigzag(uint64_t residual, unsigned n) {
+	int64_t s = sign_extend(residual, n);
+	return ((uint64_t(s) << 1) ^ uint64_t(s >> 63)) & bit_mask(n);
+}
+
+inline uint64_t unzigzag(uint64_t coded) { return (coded >> 1) ^ (0 - (coded & 1)); }
+
+// The neighbors of pixel x: left, above, above to the left. `prev` is null in the first row.
+inline void neighbors(const uint64_t *cur, const uint64_t *prev, uint32_t x, uint64_t &a, uint64_t &b, uint64_t &c) {
+	if (!prev) {
+		a = b = c = x ? cur[x - 1] : 0;
+	} else if (x == 0) {
+		a = b = c = prev[0];
+	} else {
+		a = cur[x - 1];
+		b = prev[x];
+		c = prev[x - 1];
+	}
+}
+} // namespace detail
+
+// The size of the predict-filtered data of a region of a layer, or kTooLarge.
+inline uint64_t predict_size(const Layer &layer, uint32_t width, uint32_t height) {
+	uint64_t total = 0, pixels = uint64_t(width) * height;
+	for (const Channel &c : layer.channels) {
+		if (c.type == SampleType::Pad) continue;
+		uint64_t section = detail::add_sat(1, detail::mul_sat(c.bits / 8, pixels));
+		if (c.bits % 8) section = detail::add_sat(section, detail::mul_sat(height, (uint64_t(width) * (c.bits % 8) + 7) / 8));
+		total = detail::add_sat(total, section);
+	}
+	return total;
+}
+
+// The length of the logical payload of a tile block of the layer.
+inline uint64_t stored_size(const Layer &layer, const Grid &grid) {
+	return layer.filter == Filter::Predict ? predict_size(layer, grid.width(), grid.height()) : grid.size();
+}
+
+// Applies the predict filter to tile data. Each channel takes the predictor with the lowest cost.
+inline std::vector<uint8_t> predict_encode(const Layer &layer, const Grid &grid, const uint8_t *data) {
+	using namespace detail;
+	uint32_t              w = grid.width(), h = grid.height();
+	uint64_t              pixels = uint64_t(w) * h;
+	std::vector<uint8_t>  out(size_t(predict_size(layer, w, h)));
+	std::vector<uint64_t> rows[2] = {std::vector<uint64_t>(w), std::vector<uint64_t>(w)};
+	uint64_t              pos = 0;
+	for (size_t ci = 0; ci < layer.channels.size(); ++ci) {
+		const Channel &ch = layer.channels[ci];
+		if (ch.type == SampleType::Pad) continue;
+		unsigned n = ch.bits, full = n / 8, rem = n % 8;
+		uint64_t mask = bit_mask(n);
+		auto     load = [&](uint32_t y, uint64_t *row) {
+            grid.load_row(data, ci, y, row);
+            if (ch.type != SampleType::UInt && ch.type != SampleType::UNorm && ch.type != SampleType::UFloat)
+                for (uint32_t x = 0; x < w; ++x) row[x] = order_key(ch.type, n, row[x]);
+		};
+
+		uint64_t cost[kPredictors] = {0, 0, 0, 0};
+		for (uint32_t y = 0; y < h; ++y) {
+			uint64_t       *cur = rows[y & 1].data();
+			const uint64_t *prev = y ? rows[(y - 1) & 1].data() : nullptr;
+			load(y, cur);
+			for (uint32_t x = 0; x < w; ++x) {
+				uint64_t a, b, c;
+				neighbors(cur, prev, x, a, b, c);
+				for (unsigned p = 0; p < kPredictors; ++p)
+					cost[p] += bit_length(zigzag((cur[x] - predict(p, a, b, c, mask)) & mask, n));
+			}
+		}
+		unsigned best = 0;
+		for (unsigned p = 1; p < kPredictors; ++p)
+			if (cost[p] < cost[best]) best = p;
+
+		out[size_t(pos++)] = uint8_t(best);
+		uint64_t top_at = pos + full * pixels, top_row = (uint64_t(w) * rem + 7) / 8;
+		for (uint32_t y = 0; y < h; ++y) {
+			uint64_t       *cur = rows[y & 1].data();
+			const uint64_t *prev = y ? rows[(y - 1) & 1].data() : nullptr;
+			load(y, cur);
+			uint8_t *plane = out.data() + pos + uint64_t(y) * w;
+			for (uint32_t x = 0; x < w; ++x) {
+				uint64_t a, b, c;
+				neighbors(cur, prev, x, a, b, c);
+				uint64_t coded = zigzag((cur[x] - predict(best, a, b, c, mask)) & mask, n);
+				for (unsigned k = 0; k < full; ++k) plane[k * pixels + x] = uint8_t(coded >> (8 * k));
+				if (rem) write_bits(out.data(), 8 * (top_at + y * top_row) + uint64_t(x) * rem, rem, coded >> (8 * full));
+			}
+		}
+		pos = top_at + (rem ? h * top_row : 0);
+	}
+	return out;
+}
+
+// False means that `in` is not legal.
+inline bool predict_decode(const Layer &layer, const Grid &grid, const uint8_t *in, uint64_t length, uint8_t *out) {
+	using namespace detail;
+	uint32_t w = grid.width(), h = grid.height();
+	uint64_t pixels = uint64_t(w) * h;
+	if (length != predict_size(layer, w, h)) return false;
+	std::vector<uint64_t> rows[2] = {std::vector<uint64_t>(w), std::vector<uint64_t>(w)};
+	std::vector<uint64_t> raw(w);
+	uint64_t              pos = 0;
+	for (size_t ci = 0; ci < layer.channels.size(); ++ci) {
+		const Channel &ch = layer.channels[ci];
+		if (ch.type == SampleType::Pad) continue;
+		unsigned n = ch.bits, full = n / 8, rem = n % 8;
+		uint64_t mask = bit_mask(n);
+		unsigned predictor = in[pos++];
+		if (predictor >= kPredictors) return false;
+		bool     mapped = ch.type != SampleType::UInt && ch.type != SampleType::UNorm && ch.type != SampleType::UFloat;
+		uint64_t top_at = pos + full * pixels, top_row = (uint64_t(w) * rem + 7) / 8;
+		for (uint32_t y = 0; y < h; ++y) {
+			uint64_t       *cur = rows[y & 1].data();
+			const uint64_t *prev = y ? rows[(y - 1) & 1].data() : nullptr;
+			const uint8_t  *plane = in + pos + uint64_t(y) * w;
+			for (uint32_t x = 0; x < w; ++x) {
+				uint64_t coded = 0;
+				for (unsigned k = 0; k < full; ++k) coded |= uint64_t(plane[k * pixels + x]) << (8 * k);
+				if (rem) coded |= read_bits(in, 8 * (top_at + y * top_row) + uint64_t(x) * rem, rem) << (8 * full);
+				uint64_t a, b, c;
+				neighbors(cur, prev, x, a, b, c);
+				cur[x] = (predict(predictor, a, b, c, mask) + unzigzag(coded)) & mask;
+				raw[x] = mapped ? order_raw(ch.type, n, cur[x]) : cur[x];
+			}
+			grid.store_row(out, ci, y, raw.data());
+		}
+		pos = top_at + (rem ? h * top_row : 0);
+	}
+	return true;
 }
 
 // ---- Sample values ----
@@ -602,9 +835,12 @@ inline std::string check_image(const Image &image) {
 				return who + ": channel name \"" + c.name + "\" repeats";
 			}
 		}
+		if (l.filter != Filter::None && l.filter != Filter::Predict && l.filter != Filter::Auto)
+			return who + ": the filter is not known";
 		if (l.width != 0 && l.height != 0) {
 			Grid g(l, std::min(l.width, tile_width(l)), std::min(l.height, tile_height(l)));
-			if (g.size() > 0xFFFFFFFFull) return who + ": a tile is too large, use a smaller tile size";
+			if (g.size() > 0xFFFFFFFFull || predict_size(l, g.width(), g.height()) > 0xFFFFFFFFull)
+				return who + ": a tile is too large, use a smaller tile size";
 		}
 		err = detail::check_attributes(l.attributes, who);
 		if (!err.empty()) return err;
@@ -725,6 +961,7 @@ inline std::optional<std::vector<uint8_t>> build_directory(const Image          
 		put_u32(b, rec + 40, uint32_t(tiles_at[i]));
 		put_u32(b, rec + 44, uint32_t(l.attributes.size()));
 		put_u32(b, rec + 48, l.attributes.empty() ? 0 : uint32_t(lattrs_at[i]));
+		put_u32(b, rec + 52, l.filter == Filter::Predict ? 1 : 0);
 		for (size_t c = 0; c < l.channels.size(); ++c) {
 			const Channel &ch = l.channels[c];
 			size_t         cr = size_t(chans_at[i]) + c * kChannelRecordSize;
@@ -838,6 +1075,8 @@ public:
 			l.tile_width = get_u32(r + 24);
 			l.tile_height = get_u32(r + 28);
 			if (l.tile_width == 0 || l.tile_height == 0) return fail(Status::Format, "layer: a tile size is 0");
+			if (get_u32(r + 52) > uint32_t(Filter::Predict)) return fail(Status::Format, "layer: the filter is not known");
+			l.filter = Filter(get_u32(r + 52));
 			uint64_t nc = get_u32(r + 32), chans_at = get_u32(r + 36), tiles_at = get_u32(r + 40);
 			if (nc == 0 || nc > kMaxChannels) return fail(Status::Format, "layer: the channel count is out of range");
 			if (!region(chans_at, nc, crs, 4, "channels")) return false;
@@ -951,6 +1190,7 @@ public:
 		for (Layer &l : image_.layers) {
 			l.tile_width = imgpazer::tile_width(l);
 			l.tile_height = imgpazer::tile_height(l);
+			if (l.filter == Filter::Auto) l.filter = opt_.codec != 0 ? Filter::Predict : Filter::None;
 		}
 		std::string err = check_image(image_);
 		if (!err.empty()) {
@@ -995,6 +1235,12 @@ public:
 		Rect r = tile_rect(image_.layers[layer], tx, ty);
 		Grid g(image_.layers[layer], r.width, r.height);
 		if (len != g.size()) return misuse("the tile data has the wrong size");
+		std::vector<uint8_t> filtered;
+		if (image_.layers[layer].filter == Filter::Predict) {
+			filtered = predict_encode(image_.layers[layer], g, static_cast<const uint8_t *>(data));
+			data = filtered.data();
+			len = filtered.size();
+		}
 		uint64_t at = w_->offset();
 		uint16_t flags = binpazer::flag::Critical | (opt_.crc ? binpazer::flag::HasCrc : 0);
 		if (opt_.codec == 0) {
@@ -1022,8 +1268,9 @@ public:
 		if (*entry != 0) return misuse("the tile is already written");
 		if (*from == 0) return misuse("the source tile is not written");
 		Rect a = tile_rect(image_.layers[layer], tx, ty), b = tile_rect(image_.layers[from_layer], from_tx, from_ty);
-		if (Grid(image_.layers[layer], a.width, a.height).size() !=
-		    Grid(image_.layers[from_layer], b.width, b.height).size())
+		const Layer &to = image_.layers[layer], &src = image_.layers[from_layer];
+		if (to.filter != src.filter || Grid(to, a.width, a.height).size() != Grid(src, b.width, b.height).size() ||
+		    stored_size(to, Grid(to, a.width, a.height)) != stored_size(src, Grid(src, b.width, b.height)))
 			return misuse("the two tiles have different data sizes");
 		*entry = *from;
 		return Status::Ok;
@@ -1037,6 +1284,7 @@ public:
 		const Layer &l = image_.layers[layer];
 		Grid         whole(l, l.width, l.height);
 		if (len != whole.size()) return misuse("the layer data has the wrong size");
+		if (l.width == 0 || l.height == 0) return Status::Ok;
 		const uint8_t *src = static_cast<const uint8_t *>(data);
 		for (uint32_t ty = 0; ty < tiles_y(l); ++ty) {
 			for (uint32_t tx = 0; tx < tiles_x(l); ++tx) {
@@ -1165,13 +1413,21 @@ public:
 		const Layer &l = image_.layers[layer];
 		Rect         r = tile_rect(l, tx, ty);
 		Grid         g(l, r.width, r.height);
-		if (g.size() > opt_.max_alloc) return note(Status::Limit, "the tile is larger than max_alloc");
+		if (g.size() > opt_.max_alloc || stored_size(l, g) > opt_.max_alloc)
+			return note(Status::Limit, "the tile is larger than max_alloc");
 		uint64_t at = tile_offset(layer, tx, ty);
 		if (at == 0) {
 			out = fill_data(l, g);
 			return Status::Ok;
 		}
-		return read_block(at, g.size(), out);
+		if (l.filter != Filter::Predict) return read_block(at, g.size(), out);
+		std::vector<uint8_t> filtered;
+		Status               s = read_block(at, stored_size(l, g), filtered);
+		if (s != Status::Ok) return s;
+		out.assign(size_t(g.size()), 0);
+		if (!predict_decode(l, g, filtered.data(), filtered.size(), out.data()))
+			return note(Status::Format, "a tile has a predictor that SPEC.md does not list");
+		return Status::Ok;
 	}
 
 	// Reads the packed data of a whole layer. Absent tiles give their fill.
@@ -1182,6 +1438,7 @@ public:
 		Grid         whole(l, l.width, l.height);
 		if (whole.size() > opt_.max_alloc) return note(Status::Limit, "the layer is larger than max_alloc");
 		out.assign(size_t(whole.size()), 0);
+		if (l.width == 0 || l.height == 0) return Status::Ok;
 		std::vector<uint8_t> tile;
 		for (uint32_t ty = 0; ty < tiles_y(l); ++ty) {
 			for (uint32_t tx = 0; tx < tiles_x(l); ++tx) {
@@ -1258,6 +1515,11 @@ private:
 		entries_.resize(n);
 		if (r_.header_flags & BINPAZER_HEADER_FLAG_APPENDABLE) {
 			fatal(Status::Format, "an imgpazer file is not appendable");
+			return;
+		}
+		// A file that lost its end still holds whole blocks, so the length in its header is the check.
+		if (opt_.input_size != 0 && r_.file_length != BINPAZER_FILE_LENGTH_UNKNOWN && r_.file_length != opt_.input_size) {
+			fatal(Status::Format, "the file length in the header is not the size of the input");
 			return;
 		}
 		bool     have_dir = false, have_tile = false;

@@ -9,7 +9,7 @@ int main() {
 	const uint16_t codecs[] = {binpazer::codec::Stored, binpazer::codec::Deflate, binpazer::codec::Zstd,
 	                           binpazer::codec::Lz4};
 	for (uint16_t codec : codecs) {
-		std::vector<uint8_t> file = fixture::write_sample(codec, binpazer_codecs());
+		std::vector<uint8_t> file = fixture::write_sample(codec, Filter::Predict, binpazer_codecs());
 		CHECK(!file.empty());
 		ReaderOptions opt;
 		opt.codecs = binpazer_codecs();

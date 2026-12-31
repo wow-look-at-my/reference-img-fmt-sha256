@@ -11,6 +11,7 @@ _Headings in this document are unnumbered on purpose. Refer to a section by its 
 - **No floor on the sample size.** A channel holds any width from one bit up to a full machine word. A mask does not pay for a half float.
 - **Layers are independent.** Each layer has its own rectangle, its own tile grid, its own channel list and its own packing.
 - **Sparse by construction.** A layer stores only the tiles that a writer gives it. An absent tile reads as a fill value.
+- **Compression that knows it holds pixels.** A filter predicts each sample from its neighbors and sorts the result by bit significance before a general codec runs. The codec then works on the part of the data that is not predictable.
 - **A GPU reads the file as it is.** Every record is a fixed size and every field sits on a word boundary. A shader finds a sample with integer arithmetic on the file bytes.
 - **One container for the org.** The file is a normal binpazer file. Every binpazer tool walks it, lists it and validates its blocks.
 
@@ -139,7 +140,7 @@ A name is a binpazer `string`: a `u32` byte length, the UTF-8 bytes, and a `0x00
 | 40 | 4 | `tiles_offset` | u32 | directory offset of the [tile table](#tile-table) |
 | 44 | 4 | `attribute_count` | u32 | number of layer Attribute records |
 | 48 | 4 | `attributes_offset` | u32 | directory offset of the first layer Attribute record |
-| 52 | 4 | `reserved` | u32 | must be 0 |
+| 52 | 4 | `filter` | u32 | [tile filter](#tile-filters) of the layer: `0` none, `1` predict |
 
 | Flag bit | Name | Meaning |
 |---|---|---|
@@ -290,9 +291,92 @@ position of the sample of pixel (px, py) in the tile, in bits:
 
 A `pad` channel has a plane like every other channel.
 
+### Tile filters
+
+A general codec sees a tile as bytes. It does not know that a pixel looks like its neighbors, that a sample has a width, or that the top bits of a sample change less than its low bits. A tile filter rewrites the tile data so that a codec finds that structure. The filter is lossless and it runs before the Compression Envelope:
+
+```
+write:  tile data  ->  filter  ->  codec of the envelope  ->  block payload
+read:   block payload  ->  codec of the envelope  ->  inverse filter  ->  tile data
+```
+
+The `filter` field of the Layer record selects the filter of every tile of the layer. A layer with filter `0` stores the tile data as it is. A reader that finds a filter it does not know refuses the layer.
+
+The filter and the codec are independent choices. A filtered tile without an envelope is legal, and so is an envelope around tile data with no filter.
+
+### Predict filter
+
+Filter `1` stores each channel on its own. It replaces each sample with its difference from a prediction, and it splits the differences into byte planes.
+
+The filtered data holds one section for each channel that is not `pad`, in channel order. A `pad` channel has no section, and its bits decode as 0.
+
+```
+n    = bits of the channel
+full = floor(n / 8)
+rem  = n mod 8
+
+section:
+    u8        predictor             0 none, 1 left, 2 up, 3 gradient
+    plane 0 .. plane full-1         w * h bytes each
+    top plane, when rem != 0        h rows of ceil(w * rem / 8) bytes
+
+section_size  = 1 + full * w * h + (rem != 0 ? h * ceil(w * rem / 8) : 0)
+filtered_size = sum of section_size over the channels that are not pad
+```
+
+Plane `k` holds bits `8k` to `8k + 7` of the coded sample of each pixel, one byte for each pixel, row after row from the top. The top plane holds the top `rem` bits of each coded sample as fields of `rem` bits. It follows [Bit order](#bit-order), and each of its rows starts on a byte boundary.
+
+The coded sample of a pixel comes from its raw sample in four steps:
+
+```
+key      = order(raw)
+pred     = predict(a, b, c)
+residual = (key - pred) mod 2^n
+coded    = zigzag(residual)
+```
+
+`order` maps the raw sample to an integer that grows with the value of the sample, so that close values give small differences:
+
+```
+float           raw with the top bit set       ->  all n bits of raw inverted
+                raw with the top bit clear     ->  raw with the top bit set
+sint, snorm     raw xor 2^(n-1)
+other types     raw
+```
+
+`a`, `b` and `c` are the keys of the pixels to the left, above, and above to the left, in the same tile. At an edge of the tile they are:
+
+```
+first row, first column     a = b = c = 0
+first row, other columns    b = c = a
+first column, other rows    a = c = b
+```
+
+The predictors work on keys as unsigned integers:
+
+```
+none        pred = 0
+left        pred = a
+up          pred = b
+gradient    pred = min(a, b)             when c >= max(a, b)
+            pred = max(a, b)             when c <= min(a, b)
+            pred = (a + b - c) mod 2^n   in each other case
+```
+
+`zigzag` reads the residual as a two's complement integer `s` of `n` bits and moves its sign to the low bit, so a residual near zero in either direction has zero top bits:
+
+```
+s >= 0      coded = 2 * s
+s <  0      coded = -2 * s - 1
+```
+
+A reader inverts the four steps for each pixel, row after row. A reader refuses a section whose predictor is not in the list.
+
+Each section selects its own predictor. Every selection decodes to the same samples, so the choice is the business of the writer.
+
 ### Size
 
-The logical payload length of a tile block equals `data_size` for every tile table entry that names it. `data_size` is less than `2^32`.
+The logical payload length of a tile block is fixed by the layer and the size of the tile. It equals `data_size` when the layer has no filter, and `filtered_size` when the layer has the predict filter. This holds for every tile table entry that names the block. `data_size` and `filtered_size` are less than `2^32`.
 
 ## Reader algorithm
 
@@ -300,7 +384,7 @@ The logical payload length of a tile block equals `data_size` for every tile tab
 2. Find the Image Directory block. Use the Block Index when the file has one. Walk the top-level blocks when it does not.
 3. Check `version_major`, then the three record sizes.
 4. Read the Layer records, the Channel records, the Attribute records and the names. Check each offset and each count against the payload length before any allocation.
-5. To read a tile, take its entry from the tile table. An entry of 0 gives the fill. For any other entry, read the block at that offset, check that its type is Image Tile, decode the envelope when the block is `compressed`, and check the length against `data_size`.
+5. To read a tile, take its entry from the tile table. An entry of 0 gives the fill. For any other entry, read the block at that offset, check that its type is Image Tile, decode the envelope when the block is `compressed`, and check the length against the [size](#size) that the layer implies. Then invert the filter of the layer.
 6. Find each sample with the formula of the packing of the layer.
 
 A reader MUST ignore reserved fields and unknown flag bits.
@@ -313,7 +397,8 @@ A reader MUST ignore reserved fields and unknown flag bits.
 - Write the Block Index and the footer, so a reader finds the directory with one seek.
 - Set padding bits, `pad` channels and reserved fields to 0.
 - Leave the directory uncompressed. A program can then map it and a shader can read it.
-- Leave a tile uncompressed when a GPU must read it or write it.
+- Use the predict filter on a layer whose tiles get a codec. A codec alone finds less.
+- Leave a layer without a filter and its tiles without an envelope when a GPU must read them or write them.
 
 ### Canonical layout
 
@@ -337,6 +422,15 @@ Directory payload:
 
 Each record array and each tile table starts on a multiple of 8. Each name and each value starts on a multiple of 4, and a value of a 64-bit type on a multiple of 8. An empty array, an empty name and an empty value take no bytes and have the offset 0. All padding is `0x00`. The payload ends at the last byte of the last item.
 
+Predict filter:
+
+Each section takes the predictor with the lowest cost, and the lowest number among equal costs. The cost of a predictor is the sum, over the pixels of the tile, of the bit length of the coded sample.
+
+```
+bit_length(0) = 0
+bit_length(v) = 1 + floor(log2(v))    for v > 0
+```
+
 ## Validation
 
 - The file is a valid binpazer file, and it is not appendable.
@@ -350,7 +444,9 @@ Each record array and each tile table starts on a multiple of 8. Each name and e
 - Each channel has a type and a width from [Sample types](#sample-types). Its `fill` has no bit above its width. The `fill` of a `pad` channel is 0.
 - A value of a 64-bit attribute type has a length that is a multiple of 8.
 - Each tile table entry is 0, or it is the offset of a top-level Image Tile block that is not in `large_mode`.
-- The logical payload length of each tile block equals the `data_size` of every entry that names it.
+- The `filter` of each layer is a value from the Layer record table.
+- The logical payload length of each tile block equals the [size](#size) that every entry that names it implies.
+- In a layer with the predict filter, the predictor of each section is in the list.
 - Reserved fields and reserved flag bits are 0.
 - Padding bits and the bits of `pad` channels are 0.
 
@@ -364,7 +460,7 @@ The format keeps this path free of byte work:
 - Each directory field is a whole number of 16-bit or 32-bit units at an aligned offset.
 - Record arrays have a fixed stride. No name has to be read to find a sample.
 
-A shader cannot run a compression codec and cannot check a CRC. A file for the GPU therefore stores its tiles uncompressed. A shader that writes tile data leaves `has_crc` clear on those tile blocks.
+A shader cannot run a compression codec and cannot check a CRC, and the predict filter needs each pixel before the next one. A file for the GPU therefore stores its tiles with no filter and no envelope. A shader that writes tile data leaves `has_crc` clear on those tile blocks.
 
 A host that wants a shader to write a file first writes the file with every tile present and zero. The shader then replaces the words of each tile payload. The bytes after the payload up to the next multiple of 8 are block padding and stay 0.
 
