@@ -948,21 +948,26 @@ std::vector<uint8_t> naive_predict(const Layer &l, const Grid &g, const uint8_t 
 			}
 			return coded;
 		};
-		int best = force;
-		if (best < 0) {
-			uint64_t best_cost = ~uint64_t(0);
-			for (int p = 0; p < 4; ++p) {
-				uint64_t cost = 0;
-				for (uint64_t v : coded_with(p))
-					for (; v; v >>= 1) ++cost;
-				if (cost < best_cost) {
-					best_cost = cost;
-					best = p;
+		// Each row takes its own predictor.
+		std::vector<uint64_t> all[4] = {coded_with(0), coded_with(1), coded_with(2), coded_with(3)};
+		std::vector<uint64_t> coded(key.size());
+		for (uint32_t y = 0; y < h; ++y) {
+			int best = force;
+			if (best < 0) {
+				uint64_t best_cost = ~uint64_t(0);
+				for (int p = 0; p < 4; ++p) {
+					uint64_t cost = 0;
+					for (uint32_t x = 0; x < w; ++x)
+						for (uint64_t v = all[p][size_t(y) * w + x]; v; v >>= 1) ++cost;
+					if (cost < best_cost) {
+						best_cost = cost;
+						best = p;
+					}
 				}
 			}
+			out.push_back(uint8_t(best));
+			for (uint32_t x = 0; x < w; ++x) coded[size_t(y) * w + x] = all[best][size_t(y) * w + x];
 		}
-		std::vector<uint64_t> coded = coded_with(best);
-		out.push_back(uint8_t(best));
 		for (unsigned k = 0; k < full; ++k)
 			for (uint64_t v : coded) out.push_back(uint8_t(v >> (8 * k)));
 		if (rem) {
@@ -1024,7 +1029,8 @@ void test_predict() {
 			CHECK(!"predict_encode differs from the naive filter");
 			return;
 		}
-		if (!enc.empty() && enc[0] < 4) chosen[enc[0]] = true;
+		if (l.channels[0].type != SampleType::Pad)
+			for (uint32_t y = 0; y < l.height; ++y) chosen[enc[y] & 3] = true;
 		for (int p = 0; p < 4; ++p) {
 			std::vector<uint8_t> forced = naive_predict(l, g, data.data(), p), back(data.size());
 			if (!predict_decode(l, g, forced.data(), forced.size(), back.data()) || back != data) {

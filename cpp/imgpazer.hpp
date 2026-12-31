@@ -205,6 +205,42 @@ inline void copy_bits(uint8_t *dst, uint64_t dst_pos, const uint8_t *src, uint64
 	}
 }
 
+namespace detail {
+inline uint64_t load_le64(const uint8_t *p) {
+	uint64_t v;
+	std::memcpy(&v, p, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	v = __builtin_bswap64(v);
+#endif
+	return v;
+}
+inline void store_le64(uint8_t *p, uint64_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	v = __builtin_bswap64(v);
+#endif
+	std::memcpy(p, &v, 8);
+}
+// read_bits and write_bits for a position with a whole word and one more byte of buffer after it.
+inline uint64_t read_bits_wide(const uint8_t *data, uint64_t pos, unsigned n) {
+	const uint8_t *p = data + (pos >> 3);
+	unsigned       shift = unsigned(pos & 7);
+	uint64_t       v = load_le64(p) >> shift;
+	if (shift + n > 64) v |= uint64_t(p[8]) << (64 - shift);
+	return v & bit_mask(n);
+}
+inline void write_bits_wide(uint8_t *data, uint64_t pos, unsigned n, uint64_t value) {
+	uint8_t *p = data + (pos >> 3);
+	unsigned shift = unsigned(pos & 7);
+	uint64_t mask = bit_mask(n);
+	value &= mask;
+	store_le64(p, (load_le64(p) & ~(mask << shift)) | (value << shift));
+	if (shift + n > 64) {
+		unsigned spill = (1u << (shift + n - 64)) - 1;
+		p[8] = uint8_t((p[8] & ~spill) | unsigned(value >> (64 - shift)));
+	}
+}
+} // namespace detail
+
 inline int64_t sign_extend(uint64_t raw, unsigned n) {
 	if (n >= 64) return int64_t(raw);
 	uint64_t sign = uint64_t(1) << (n - 1);
@@ -310,7 +346,7 @@ public:
 	}
 
 	// Reads the raw samples of one row of one channel. A sample of whole bytes on a byte boundary takes a short path.
-	void load_row(const uint8_t *data, size_t channel, uint32_t py, uint64_t *out) const {
+	template <class W> void load_row(const uint8_t *data, size_t channel, uint32_t py, W *out) const {
 		const Chan &c = chans_[channel];
 		uint64_t    pos = position(channel, 0, py);
 		uint32_t    step = runs_[c.run].unit_bits;
@@ -335,10 +371,12 @@ public:
 				break;
 			}
 		}
-		for (uint32_t x = 0; x < width_; ++x, pos += step) out[x] = read_bits(data, pos, c.bits);
+		uint32_t x = 0;
+		for (; x < width_ && (pos >> 3) + 9 <= size_; ++x, pos += step) out[x] = detail::read_bits_wide(data, pos, c.bits);
+		for (; x < width_; ++x, pos += step) out[x] = read_bits(data, pos, c.bits);
 	}
 
-	void store_row(uint8_t *data, size_t channel, uint32_t py, const uint64_t *in) const {
+	template <class W> void store_row(uint8_t *data, size_t channel, uint32_t py, const W *in) const {
 		const Chan &c = chans_[channel];
 		uint64_t    pos = position(channel, 0, py);
 		uint32_t    step = runs_[c.run].unit_bits;
@@ -349,7 +387,9 @@ public:
 				for (size_t i = 0; i < bytes; ++i) p[i] = uint8_t(in[x] >> (8 * i));
 			return;
 		}
-		for (uint32_t x = 0; x < width_; ++x, pos += step) write_bits(data, pos, c.bits, in[x]);
+		uint32_t x = 0;
+		for (; x < width_ && (pos >> 3) + 9 <= size_; ++x, pos += step) detail::write_bits_wide(data, pos, c.bits, in[x]);
+		for (; x < width_; ++x, pos += step) write_bits(data, pos, c.bits, in[x]);
 	}
 
 private:
@@ -425,44 +465,6 @@ inline uint64_t order_raw(SampleType type, unsigned n, uint64_t key) {
 	return key;
 }
 
-inline constexpr unsigned kPredictors = 4;
-
-inline uint64_t predict(unsigned predictor, uint64_t a, uint64_t b, uint64_t c, uint64_t mask) {
-	switch (predictor) {
-	case 1:
-		return a;
-	case 2:
-		return b;
-	case 3: {
-		uint64_t lo = std::min(a, b), hi = std::max(a, b);
-		if (c >= hi) return lo;
-		if (c <= lo) return hi;
-		return (a + b - c) & mask;
-	}
-	default:
-		return 0;
-	}
-}
-
-inline uint64_t zigzag(uint64_t residual, unsigned n) {
-	int64_t s = sign_extend(residual, n);
-	return ((uint64_t(s) << 1) ^ uint64_t(s >> 63)) & bit_mask(n);
-}
-
-inline uint64_t unzigzag(uint64_t coded) { return (coded >> 1) ^ (0 - (coded & 1)); }
-
-// The neighbors of pixel x: left, above, above to the left. `prev` is null in the first row.
-inline void neighbors(const uint64_t *cur, const uint64_t *prev, uint32_t x, uint64_t &a, uint64_t &b, uint64_t &c) {
-	if (!prev) {
-		a = b = c = x ? cur[x - 1] : 0;
-	} else if (x == 0) {
-		a = b = c = prev[0];
-	} else {
-		a = cur[x - 1];
-		b = prev[x];
-		c = prev[x - 1];
-	}
-}
 } // namespace detail
 
 // The size of the predict-filtered data of a region of a layer, or kTooLarge.
@@ -470,7 +472,7 @@ inline uint64_t predict_size(const Layer &layer, uint32_t width, uint32_t height
 	uint64_t total = 0, pixels = uint64_t(width) * height;
 	for (const Channel &c : layer.channels) {
 		if (c.type == SampleType::Pad) continue;
-		uint64_t section = detail::add_sat(1, detail::mul_sat(c.bits / 8, pixels));
+		uint64_t section = detail::add_sat(height, detail::mul_sat(c.bits / 8, pixels));
 		if (c.bits % 8) section = detail::add_sat(section, detail::mul_sat(height, (uint64_t(width) * (c.bits % 8) + 7) / 8));
 		total = detail::add_sat(total, section);
 	}
@@ -482,95 +484,219 @@ inline uint64_t stored_size(const Layer &layer, const Grid &grid) {
 	return layer.filter == Filter::Predict ? predict_size(layer, grid.width(), grid.height()) : grid.size();
 }
 
-// Applies the predict filter to tile data. Each channel takes the predictor with the lowest cost.
+// The row functions below are templates on W, the narrowest unsigned type that holds a sample of the channel.
+// A narrow W lets the compiler use vector instructions. The result does not depend on W.
+namespace detail {
+inline constexpr unsigned kPredictors = 4;
+
+inline bool has_order_map(SampleType t) {
+	return t == SampleType::Float || t == SampleType::SInt || t == SampleType::SNorm;
+}
+
+template <class W> inline W zigzag(W residual, unsigned n, W mask) {
+	return W(((residual << 1) ^ (0 - (residual >> (n - 1)))) & mask);
+}
+
+template <class W> inline W unzigzag(W coded) { return W((coded >> 1) ^ (0 - (coded & 1))); }
+
+template <class W> inline W gradient(W a, W b, W c, W mask) {
+	W lo = std::min(a, b), hi = std::max(a, b);
+	return c >= hi ? lo : c <= lo ? hi : W((a + b - c) & mask);
+}
+
+// Writes the coded samples of one row for one predictor, and returns the cost of the row.
+// `prev` is the row above, or null in the first row, where every predictor but `none` is `left`.
+template <class W>
+inline uint64_t predict_row(unsigned predictor, const W *cur, const W *prev, uint32_t w, unsigned n, W *coded) {
+	W        mask = W(bit_mask(n));
+	W        first = prev ? prev[0] : W(0);
+	uint64_t cost = 0;
+	if (predictor == 0) {
+		for (uint32_t x = 0; x < w; ++x) coded[x] = zigzag<W>(cur[x], n, mask);
+	} else if (predictor == 1 || !prev) {
+		coded[0] = zigzag<W>(W((cur[0] - first) & mask), n, mask);
+		for (uint32_t x = 1; x < w; ++x) coded[x] = zigzag<W>(W((cur[x] - cur[x - 1]) & mask), n, mask);
+	} else if (predictor == 2) {
+		for (uint32_t x = 0; x < w; ++x) coded[x] = zigzag<W>(W((cur[x] - prev[x]) & mask), n, mask);
+	} else {
+		coded[0] = zigzag<W>(W((cur[0] - first) & mask), n, mask);
+		for (uint32_t x = 1; x < w; ++x)
+			coded[x] = zigzag<W>(W((cur[x] - gradient<W>(cur[x - 1], prev[x], prev[x - 1], mask)) & mask), n, mask);
+	}
+	for (uint32_t x = 0; x < w; ++x) cost += bit_length(coded[x]);
+	return cost;
+}
+
+// Turns the coded samples of one row back into keys, in place.
+template <class W> inline void unpredict_row(unsigned predictor, W *cur, const W *prev, uint32_t w, W mask) {
+	W first = prev ? prev[0] : W(0);
+	if (predictor == 0) {
+		for (uint32_t x = 0; x < w; ++x) cur[x] = W(unzigzag<W>(cur[x]) & mask);
+	} else if (predictor == 1 || !prev) {
+		W left = first;
+		for (uint32_t x = 0; x < w; ++x) cur[x] = left = W((left + unzigzag<W>(cur[x])) & mask);
+	} else if (predictor == 2) {
+		for (uint32_t x = 0; x < w; ++x) cur[x] = W((prev[x] + unzigzag<W>(cur[x])) & mask);
+	} else {
+		cur[0] = W((first + unzigzag<W>(cur[0])) & mask);
+		for (uint32_t x = 1; x < w; ++x)
+			cur[x] = W((gradient<W>(cur[x - 1], prev[x], prev[x - 1], mask) + unzigzag<W>(cur[x])) & mask);
+	}
+}
+
+// Packs the top `rem` bits of each coded sample of a row into bytes, low bits first.
+template <class W> inline void pack_top(const W *coded, uint32_t w, unsigned shift, unsigned rem, uint8_t *dst) {
+	uint32_t acc = 0, field = (1u << rem) - 1;
+	unsigned have = 0;
+	for (uint32_t x = 0; x < w; ++x) {
+		acc |= (uint32_t(coded[x] >> shift) & field) << have;
+		have += rem;
+		while (have >= 8) {
+			*dst++ = uint8_t(acc);
+			acc >>= 8;
+			have -= 8;
+		}
+	}
+	if (have) *dst = uint8_t(acc);
+}
+
+template <class W> inline void unpack_top(const uint8_t *src, uint32_t w, unsigned shift, unsigned rem, W *coded) {
+	uint32_t acc = 0, field = (1u << rem) - 1;
+	unsigned have = 0;
+	for (uint32_t x = 0; x < w; ++x) {
+		while (have < rem) {
+			acc |= uint32_t(*src++) << have;
+			have += 8;
+		}
+		coded[x] = W(coded[x] | W(W(acc & field) << shift));
+		acc >>= rem;
+		have -= rem;
+	}
+}
+
+// Filters one channel into its section at `out`.
+template <class W>
+inline void predict_channel(const Grid &grid, const uint8_t *data, size_t ci, const Channel &ch, uint8_t *out) {
+	uint32_t       w = grid.width(), h = grid.height();
+	uint64_t       pixels = uint64_t(w) * h;
+	unsigned       n = ch.bits, full = n / 8, rem = n % 8;
+	uint8_t       *planes = out + h, *top = planes + full * pixels;
+	uint64_t       top_row = (uint64_t(w) * rem + 7) / 8;
+	std::vector<W> rows[2] = {std::vector<W>(w), std::vector<W>(w)};
+	std::vector<W> coded[2] = {std::vector<W>(w), std::vector<W>(w)};
+	bool           mapped = has_order_map(ch.type);
+	for (uint32_t y = 0; y < h; ++y) {
+		W       *cur = rows[y & 1].data();
+		const W *prev = y ? rows[(y - 1) & 1].data() : nullptr;
+		grid.load_row(data, ci, y, cur);
+		if (mapped)
+			for (uint32_t x = 0; x < w; ++x) cur[x] = W(order_key(ch.type, n, cur[x]));
+		// `keep` names the buffer of the best row so far. Each new candidate goes to the other buffer.
+		unsigned best = 0, keep = 0;
+		uint64_t best_cost = predict_row<W>(0, cur, prev, w, n, coded[0].data());
+		// In the first row the other predictors all equal `left`.
+		unsigned last = prev ? kPredictors : 2;
+		for (unsigned p = 1; p < last; ++p) {
+			uint64_t cost = predict_row<W>(p, cur, prev, w, n, coded[keep ^ 1].data());
+			if (cost < best_cost) {
+				best_cost = cost;
+				best = p;
+				keep ^= 1;
+			}
+		}
+		out[y] = uint8_t(best);
+		const W *row = coded[keep].data();
+		for (unsigned k = 0; k < full; ++k) {
+			uint8_t *dst = planes + k * pixels + uint64_t(y) * w;
+			for (uint32_t x = 0; x < w; ++x) dst[x] = uint8_t(row[x] >> (8 * k));
+		}
+		if (rem) pack_top<W>(row, w, 8 * full, rem, top + y * top_row);
+	}
+}
+
+// Inverts one section. False means that a predictor is not in the list.
+template <class W>
+inline bool unpredict_channel(const Grid &grid, const uint8_t *in, size_t ci, const Channel &ch, uint8_t *out) {
+	uint32_t       w = grid.width(), h = grid.height();
+	uint64_t       pixels = uint64_t(w) * h;
+	unsigned       n = ch.bits, full = n / 8, rem = n % 8;
+	const uint8_t *planes = in + h, *top = planes + full * pixels;
+	uint64_t       top_row = (uint64_t(w) * rem + 7) / 8;
+	std::vector<W> rows[2] = {std::vector<W>(w), std::vector<W>(w)};
+	std::vector<W> raw(w);
+	bool           mapped = has_order_map(ch.type);
+	for (uint32_t y = 0; y < h; ++y) {
+		W       *cur = rows[y & 1].data();
+		const W *prev = y ? rows[(y - 1) & 1].data() : nullptr;
+		if (in[y] >= kPredictors) return false;
+		if (full == 0) std::fill(cur, cur + w, W(0));
+		for (unsigned k = 0; k < full; ++k) {
+			const uint8_t *src = planes + k * pixels + uint64_t(y) * w;
+			if (k == 0) {
+				for (uint32_t x = 0; x < w; ++x) cur[x] = W(src[x]);
+			} else {
+				for (uint32_t x = 0; x < w; ++x) cur[x] = W(cur[x] | W(W(src[x]) << (8 * k)));
+			}
+		}
+		if (rem) unpack_top<W>(top + y * top_row, w, 8 * full, rem, cur);
+		unpredict_row<W>(in[y], cur, prev, w, W(bit_mask(n)));
+		if (mapped) {
+			for (uint32_t x = 0; x < w; ++x) raw[x] = W(order_raw(ch.type, n, cur[x]));
+			grid.store_row(out, ci, y, raw.data());
+		} else {
+			grid.store_row(out, ci, y, cur);
+		}
+	}
+	return true;
+}
+} // namespace detail
+
+// Applies the predict filter to tile data. Each row of each channel takes the predictor with the lowest cost.
 inline std::vector<uint8_t> predict_encode(const Layer &layer, const Grid &grid, const uint8_t *data) {
-	using namespace detail;
-	uint32_t              w = grid.width(), h = grid.height();
-	uint64_t              pixels = uint64_t(w) * h;
-	std::vector<uint8_t>  out(size_t(predict_size(layer, w, h)));
-	std::vector<uint64_t> rows[2] = {std::vector<uint64_t>(w), std::vector<uint64_t>(w)};
-	uint64_t              pos = 0;
+	uint32_t             w = grid.width(), h = grid.height();
+	std::vector<uint8_t> out(size_t(predict_size(layer, w, h)));
+	Layer                one;
+	uint64_t             pos = 0;
 	for (size_t ci = 0; ci < layer.channels.size(); ++ci) {
 		const Channel &ch = layer.channels[ci];
 		if (ch.type == SampleType::Pad) continue;
-		unsigned n = ch.bits, full = n / 8, rem = n % 8;
-		uint64_t mask = bit_mask(n);
-		auto     load = [&](uint32_t y, uint64_t *row) {
-            grid.load_row(data, ci, y, row);
-            if (ch.type != SampleType::UInt && ch.type != SampleType::UNorm && ch.type != SampleType::UFloat)
-                for (uint32_t x = 0; x < w; ++x) row[x] = order_key(ch.type, n, row[x]);
-		};
-
-		uint64_t cost[kPredictors] = {0, 0, 0, 0};
-		for (uint32_t y = 0; y < h; ++y) {
-			uint64_t       *cur = rows[y & 1].data();
-			const uint64_t *prev = y ? rows[(y - 1) & 1].data() : nullptr;
-			load(y, cur);
-			for (uint32_t x = 0; x < w; ++x) {
-				uint64_t a, b, c;
-				neighbors(cur, prev, x, a, b, c);
-				for (unsigned p = 0; p < kPredictors; ++p)
-					cost[p] += bit_length(zigzag((cur[x] - predict(p, a, b, c, mask)) & mask, n));
-			}
-		}
-		unsigned best = 0;
-		for (unsigned p = 1; p < kPredictors; ++p)
-			if (cost[p] < cost[best]) best = p;
-
-		out[size_t(pos++)] = uint8_t(best);
-		uint64_t top_at = pos + full * pixels, top_row = (uint64_t(w) * rem + 7) / 8;
-		for (uint32_t y = 0; y < h; ++y) {
-			uint64_t       *cur = rows[y & 1].data();
-			const uint64_t *prev = y ? rows[(y - 1) & 1].data() : nullptr;
-			load(y, cur);
-			uint8_t *plane = out.data() + pos + uint64_t(y) * w;
-			for (uint32_t x = 0; x < w; ++x) {
-				uint64_t a, b, c;
-				neighbors(cur, prev, x, a, b, c);
-				uint64_t coded = zigzag((cur[x] - predict(best, a, b, c, mask)) & mask, n);
-				for (unsigned k = 0; k < full; ++k) plane[k * pixels + x] = uint8_t(coded >> (8 * k));
-				if (rem) write_bits(out.data(), 8 * (top_at + y * top_row) + uint64_t(x) * rem, rem, coded >> (8 * full));
-			}
-		}
-		pos = top_at + (rem ? h * top_row : 0);
+		uint8_t *section = out.data() + pos;
+		if (ch.bits <= 8)
+			detail::predict_channel<uint8_t>(grid, data, ci, ch, section);
+		else if (ch.bits <= 16)
+			detail::predict_channel<uint16_t>(grid, data, ci, ch, section);
+		else if (ch.bits <= 32)
+			detail::predict_channel<uint32_t>(grid, data, ci, ch, section);
+		else
+			detail::predict_channel<uint64_t>(grid, data, ci, ch, section);
+		one.channels.assign(1, ch);
+		pos += predict_size(one, w, h);
 	}
 	return out;
 }
 
-// False means that `in` is not legal.
+// Inverts the predict filter into `out`, which the caller gives with each byte clear. False means that `in` is not legal.
 inline bool predict_decode(const Layer &layer, const Grid &grid, const uint8_t *in, uint64_t length, uint8_t *out) {
-	using namespace detail;
 	uint32_t w = grid.width(), h = grid.height();
-	uint64_t pixels = uint64_t(w) * h;
 	if (length != predict_size(layer, w, h)) return false;
-	std::vector<uint64_t> rows[2] = {std::vector<uint64_t>(w), std::vector<uint64_t>(w)};
-	std::vector<uint64_t> raw(w);
-	uint64_t              pos = 0;
+	Layer    one;
+	uint64_t pos = 0;
 	for (size_t ci = 0; ci < layer.channels.size(); ++ci) {
 		const Channel &ch = layer.channels[ci];
 		if (ch.type == SampleType::Pad) continue;
-		unsigned n = ch.bits, full = n / 8, rem = n % 8;
-		uint64_t mask = bit_mask(n);
-		unsigned predictor = in[pos++];
-		if (predictor >= kPredictors) return false;
-		bool     mapped = ch.type != SampleType::UInt && ch.type != SampleType::UNorm && ch.type != SampleType::UFloat;
-		uint64_t top_at = pos + full * pixels, top_row = (uint64_t(w) * rem + 7) / 8;
-		for (uint32_t y = 0; y < h; ++y) {
-			uint64_t       *cur = rows[y & 1].data();
-			const uint64_t *prev = y ? rows[(y - 1) & 1].data() : nullptr;
-			const uint8_t  *plane = in + pos + uint64_t(y) * w;
-			for (uint32_t x = 0; x < w; ++x) {
-				uint64_t coded = 0;
-				for (unsigned k = 0; k < full; ++k) coded |= uint64_t(plane[k * pixels + x]) << (8 * k);
-				if (rem) coded |= read_bits(in, 8 * (top_at + y * top_row) + uint64_t(x) * rem, rem) << (8 * full);
-				uint64_t a, b, c;
-				neighbors(cur, prev, x, a, b, c);
-				cur[x] = (predict(predictor, a, b, c, mask) + unzigzag(coded)) & mask;
-				raw[x] = mapped ? order_raw(ch.type, n, cur[x]) : cur[x];
-			}
-			grid.store_row(out, ci, y, raw.data());
-		}
-		pos = top_at + (rem ? h * top_row : 0);
+		const uint8_t *section = in + pos;
+		bool           ok;
+		if (ch.bits <= 8)
+			ok = detail::unpredict_channel<uint8_t>(grid, section, ci, ch, out);
+		else if (ch.bits <= 16)
+			ok = detail::unpredict_channel<uint16_t>(grid, section, ci, ch, out);
+		else if (ch.bits <= 32)
+			ok = detail::unpredict_channel<uint32_t>(grid, section, ci, ch, out);
+		else
+			ok = detail::unpredict_channel<uint64_t>(grid, section, ci, ch, out);
+		if (!ok) return false;
+		one.channels.assign(1, ch);
+		pos += predict_size(one, w, h);
 	}
 	return true;
 }
