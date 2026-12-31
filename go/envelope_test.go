@@ -1,6 +1,6 @@
 // Tests of the LZ4 frame walk.
 
-package imgpazer
+package refimg
 
 import (
 	"bytes"

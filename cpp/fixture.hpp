@@ -1,9 +1,9 @@
 // The recipe of the shared fixtures in testdata/. The Go tests and the GPU tests
 // build the same images, so a change here changes every implementation.
-#ifndef IMGPAZER_FIXTURE_HPP
-#define IMGPAZER_FIXTURE_HPP
+#ifndef REFIMG_FIXTURE_HPP
+#define REFIMG_FIXTURE_HPP
 
-#include "imgpazer.hpp"
+#include "refimg.hpp"
 
 namespace fixture {
 
@@ -15,20 +15,20 @@ inline uint64_t splitmix64(uint64_t x) {
 }
 
 // The raw sample of a fixture pixel.
-inline uint64_t sample(const imgpazer::Channel &c, size_t layer, size_t channel, uint32_t x, uint32_t y) {
-	if (c.type == imgpazer::SampleType::Pad) return 0;
+inline uint64_t sample(const refimg::Channel &c, size_t layer, size_t channel, uint32_t x, uint32_t y) {
+	if (c.type == refimg::SampleType::Pad) return 0;
 	uint64_t key = (uint64_t(layer) << 48) | (uint64_t(channel) << 32) | (uint64_t(y) << 16) | x;
-	return splitmix64(key) & imgpazer::bit_mask(c.bits);
+	return splitmix64(key) & refimg::bit_mask(c.bits);
 }
 
-inline imgpazer::Image sample_image() {
-	using namespace imgpazer;
+inline refimg::Image sample_image() {
+	using namespace refimg;
 	using T = SampleType;
 	Image img;
 	img.width = 16;
 	img.height = 12;
 	img.attributes = {
-		Attribute::string("title", "imgpazer sample"),
+		Attribute::string("title", "refimg sample"),
 		Attribute::f64("gamma", {2.2}),
 		Attribute::u64("frame", {7}),
 		Attribute::i64("offset", {-3, 4}),
@@ -131,15 +131,15 @@ inline constexpr size_t kMaskLayer = 2;
 inline constexpr size_t kAliasLayer = 7;
 
 // The packed data of a whole fixture layer. In `hdr`, each tile with an odd tx + ty holds only the fill.
-inline std::vector<uint8_t> layer_data(const imgpazer::Image &img, size_t li) {
-	using namespace imgpazer;
+inline std::vector<uint8_t> layer_data(const refimg::Image &img, size_t li) {
+	using namespace refimg;
 	const Layer         &l = img.layers[li];
 	size_t               src = li == kAliasLayer ? kMaskLayer : li;
 	Grid                 g(l, l.width, l.height);
 	std::vector<uint8_t> data(size_t(g.size()));
 	for (uint32_t y = 0; y < l.height; ++y) {
 		for (uint32_t x = 0; x < l.width; ++x) {
-			bool fill = li == kHdrLayer && ((x / imgpazer::tile_width(l) + y / imgpazer::tile_height(l)) & 1);
+			bool fill = li == kHdrLayer && ((x / refimg::tile_width(l) + y / refimg::tile_height(l)) & 1);
 			for (size_t c = 0; c < l.channels.size(); ++c)
 				g.set(data.data(), c, x, y, fill ? l.channels[c].fill : sample(l.channels[c], src, c, x, y));
 		}
@@ -148,8 +148,8 @@ inline std::vector<uint8_t> layer_data(const imgpazer::Image &img, size_t li) {
 }
 
 // Writes the sample file.
-inline std::vector<uint8_t> write_sample(uint16_t codec, imgpazer::Filter filter, imgpazer::Codecs codecs = {}) {
-	using namespace imgpazer;
+inline std::vector<uint8_t> write_sample(uint16_t codec, refimg::Filter filter, refimg::Codecs codecs = {}) {
+	using namespace refimg;
 	Image img = sample_image();
 	for (Layer &l : img.layers) l.filter = filter;
 	MemoryFile    file;
@@ -172,7 +172,7 @@ inline std::vector<uint8_t> write_sample(uint16_t codec, imgpazer::Filter filter
 
 // Writes the file of the Example section of SPEC.md.
 inline std::vector<uint8_t> write_example() {
-	using namespace imgpazer;
+	using namespace refimg;
 	Image img;
 	img.width = 4;
 	img.height = 2;
@@ -195,4 +195,4 @@ inline std::vector<uint8_t> write_example() {
 
 } // namespace fixture
 
-#endif // IMGPAZER_FIXTURE_HPP
+#endif // REFIMG_FIXTURE_HPP

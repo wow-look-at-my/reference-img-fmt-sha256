@@ -1,6 +1,6 @@
-// Package imgpazer reads and writes imgpazer files: layered images on the
+// Package refimg reads and writes refimg files: layered images on the
 // binpazer container. SPEC.md at the repository root defines the format.
-package imgpazer
+package refimg
 
 import (
 	"encoding/binary"
@@ -25,23 +25,23 @@ const (
 
 // The GUIDs of the format.
 var (
-	WriterGUID    = binpazer.GUID{'i', 'm', 'g', 'p', 'a', 'z', 'e', 'r', 0, 0, 0, 0, 0, 0, 0, 0}
-	DirectoryGUID = binpazer.GUID{'i', 'm', 'g', 'p', 'a', 'z', 'e', 'r', 0, 0, 0, 0, 0, 0, 0, 1}
-	TileGUID      = binpazer.GUID{'i', 'm', 'g', 'p', 'a', 'z', 'e', 'r', 0, 0, 0, 0, 0, 0, 0, 2}
+	WriterGUID    = binpazer.GUID{'r', 'e', 'f', 'i', 'm', 'g', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	DirectoryGUID = binpazer.GUID{'r', 'e', 'f', 'i', 'm', 'g', 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	TileGUID      = binpazer.GUID{'r', 'e', 'f', 'i', 'm', 'g', 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}
 )
 
 // Match these with errors.Is. A checksum error is binpazer.ErrCRCMismatch, a
 // missing codec is binpazer.ErrCodecUnavailable, and an IO error passes through.
 var (
 	// ErrNotImage means that the input is not a binpazer file, or has no Image Directory type.
-	ErrNotImage = errors.New("imgpazer: not an image")
+	ErrNotImage = errors.New("refimg: not an image")
 	// ErrVersion means a container or directory version that this package does not read.
-	ErrVersion = errors.New("imgpazer: unsupported version")
+	ErrVersion = errors.New("refimg: unsupported version")
 	// ErrFormat means that the file breaks a rule of SPEC.md.
-	ErrFormat = errors.New("imgpazer: invalid file")
-	ErrLimit  = errors.New("imgpazer: allocation limit exceeded")
+	ErrFormat = errors.New("refimg: invalid file")
+	ErrLimit  = errors.New("refimg: allocation limit exceeded")
 	// ErrInvalid means that the caller gave an image or an argument that SPEC.md does not allow.
-	ErrInvalid = errors.New("imgpazer: invalid argument")
+	ErrInvalid = errors.New("refimg: invalid argument")
 )
 
 // SampleType says how the bits of a sample give its value.

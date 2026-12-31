@@ -1,6 +1,6 @@
-# reference-img-fmt (imgpazer) -- developer notes
+# reference-img-fmt -- developer notes
 
-The imgpazer image format (SPEC.md, the contract) with implementations that stay in step. README.md is the user story. This file is for work on the code.
+The reference-img-fmt image format (SPEC.md, the contract) with implementations that stay in step. README.md is the user story. This file is for work on the code.
 
 ## The invariant: every CPU implementation writes byte-identical output
 
@@ -10,9 +10,9 @@ A change to writer bytes changes every writer and the fixtures in one commit: `m
 
 | Fixture | Written by | Checked how |
 |---|---|---|
-| `example.imgpazer` and `sample*.imgpazer` | `cpp/gen.cpp` | each writer reproduces the bytes |
-| `cpp-*.imgpazer` | `cpp/gen.cpp`, with the system codec libraries | Go decodes them |
-| `go-*.imgpazer` | the Go tests, with `IMGPAZER_UPDATE_GOLDEN=1` | C++ decodes them |
+| `example.refimg` and `sample*.refimg` | `cpp/gen.cpp` | each writer reproduces the bytes |
+| `cpp-*.refimg` | `cpp/gen.cpp`, with the system codec libraries | Go decodes them |
+| `go-*.refimg` | the Go tests, with `REFIMG_UPDATE_GOLDEN=1` | C++ decodes them |
 
 Codec output depends on the encoder. The codec fixtures are decoded and never compared.
 
@@ -46,15 +46,14 @@ Anything one CPU implementation can express. The other one must. The reader of e
 | directory codec | `build_directory` / `parse_directory` | `BuildDirectory` / `ParseDirectory` |
 | predict filter | `predict_encode` / `predict_decode` / `predict_size` | `PredictEncode` / `PredictDecode` / `PredictSize` |
 
-The GLSL library has the read path, the conversions (`ipz_to_float`, `ipz_from_float`, and the double forms), and `ipz_encode_word`. It has no container code: the host finds the directory and passes its offset.
+The GLSL library has the read path, the conversions (`refimg_to_float`, `refimg_from_float`, and the double forms), and `refimg_encode_word`. It has no container code: the host finds the directory and passes its offset.
 
 ## Invariants worth knowing
 
 - **The directory parser has a budget.** The regions of a directory do not overlap, so their sizes add up to the payload length at most. `DirectoryParser::spend` enforces it. Without it a small file can describe an unbounded number of records.
 - **Every untrusted size is checked before an allocation.** A tile length is compared with the size that the directory implies. `max_alloc` bounds a tile, a layer and the directory.
 - **A failed tile read leaves the reader usable.** The C++ reader clears the sticky error of the binpazer reader after it reports it.
-- **The predict filter is part of the byte contract.** Each row takes the predictor with the lowest cost, with ties to the lowest id, so every writer selects the same one. `naive_predict` in `cpp/test.cpp` is a plain transcription of SPEC.md. The fast code must equal it. `sample-predict.imgpazer` pins the bytes across implementations.
-- **The filter must earn its place.** `test_codec` fails when zstd behind the filter is not clearly smaller than zstd alone on the content of `cpp/content.hpp`. `make -C cpp bench` prints the README tables. Run it again after a change to the filter.
+- **The predict filter is part of the byte contract.** Each row takes the predictor with the lowest cost, with ties to the lowest id, so every writer selects the same one. `naive_predict` in `cpp/test.cpp` is a plain transcription of SPEC.md. The fast code must equal it. `sample-predict.refimg` pins the bytes across implementations.
 - **The filter never costs space.** The filter flag is per tile, in the low bits of the tile table entry. With the automatic policy and a codec, a writer encodes each tile both ways and keeps the smaller block. A tie goes to no filter. `test_codec` fails when that gives a larger file than the codec alone on any content of `cpp/content.hpp` and `cpp/gbuffer.hpp`. When the gain on the noisy content drops. `make -C cpp bench` prints the README tables.
 - **The caller clears unused bits.** `write_tile` and `WriteTile` store the bytes they get. Padding bits and `pad` channels that are not 0 survive in a plain tile. They are lost in a filtered one, so with the automatic policy the result depends on which block was smaller. A fix belongs in both writers at once.
 - **A truncated file is an error.** The reader compares the input size with the file length of the header. Without that, a file that lost its index or its footer still reads.

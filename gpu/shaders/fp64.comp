@@ -21,20 +21,20 @@ layout(std140, binding = 2) uniform Params {
 	uint unused;
 } params;
 
-#define IPZ_WORD(i) file.words[i]
-#define IPZ_FP64
-#include "imgpazer.glsl"
+#define REFIMG_WORD(i) file.words[i]
+#define REFIMG_FP64
+#include "refimg.glsl"
 
 void main() {
-	IpzLayer L = ipz_layer(ipz_open(params.directory), params.layer);
-	IpzChannel C = ipz_channel(L, params.channel);
+	RefimgLayer L = refimg_layer(refimg_open(params.directory), params.layer);
+	RefimgChannel C = refimg_channel(L, params.channel);
 	uvec2 p = gl_GlobalInvocationID.xy;
-	if (C.status != IPZ_OK || p.x >= L.size.x || p.y >= L.size.y) return;
+	if (C.status != REFIMG_OK || p.x >= L.size.x || p.y >= L.size.y) return;
 	uvec2 raw;
-	ipz_sample(L, C, ivec2(p), raw);
-	double value = ipz_to_double(C, raw);
+	refimg_sample(L, C, ivec2(p), raw);
+	double value = refimg_to_double(C, raw);
 	uvec2 value_bits = unpackDouble2x32(value);
-	uvec2 back = ipz_from_double(C, value);
+	uvec2 back = refimg_from_double(C, value);
 	uint at = 4u * (p.y * L.size.x + p.x);
 	result.words[at] = value_bits.x;
 	result.words[at + 1u] = value_bits.y;

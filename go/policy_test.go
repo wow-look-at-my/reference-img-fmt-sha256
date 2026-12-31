@@ -1,6 +1,6 @@
 // Tests of the filter policy of a layer and the filter of each tile.
 
-package imgpazer
+package refimg
 
 import (
 	"bytes"
@@ -29,20 +29,20 @@ func tileFilters(r *Reader, layer int) []Filter {
 
 func TestSampleTileFilters(t *testing.T) {
 	for name, padded := range map[string]Filter{
-		"sample.imgpazer": FilterNone, "sample-stored.imgpazer": FilterNone, "sample-predict.imgpazer": FilterPredict,
-		"sample-auto.imgpazer": FilterPredict, "cpp-deflate.imgpazer": FilterPredict,
-		"cpp-zstd.imgpazer": FilterPredict, "cpp-lz4.imgpazer": FilterPredict,
+		"sample.refimg": FilterNone, "sample-stored.refimg": FilterNone, "sample-predict.refimg": FilterPredict,
+		"sample-auto.refimg": FilterPredict, "cpp-deflate.refimg": FilterPredict,
+		"cpp-zstd.refimg": FilterPredict, "cpp-lz4.refimg": FilterPredict,
 	} {
 		r := mustOpen(t, readFixture(t, name))
 		assert.Equal(t, []Filter{padded}, tileFilters(r, paddedLayer), name)
 		for li := range r.Image().Layers {
 			assert.Equal(t, FilterAuto, r.Image().Layers[li].Filter, "a file has no policy")
 			switch name {
-			case "sample-predict.imgpazer":
+			case "sample-predict.refimg":
 				assert.NotContains(t, tileFilters(r, li), FilterNone, li)
-			case "sample.imgpazer", "sample-stored.imgpazer":
+			case "sample.refimg", "sample-stored.refimg":
 				assert.NotContains(t, tileFilters(r, li), FilterPredict, li)
-			case "sample-auto.imgpazer":
+			case "sample-auto.refimg":
 				if li != paddedLayer {
 					assert.NotContains(t, tileFilters(r, li), FilterPredict, li)
 				}

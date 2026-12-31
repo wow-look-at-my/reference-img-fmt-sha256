@@ -4,7 +4,7 @@
 #include "fixture.hpp"
 #include "gbuffer.hpp"
 
-using namespace imgpazer;
+using namespace refimg;
 
 int main(int argc, char **argv) {
 	std::string dir = argc > 1 ? argv[1] : "../testdata";
@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
 
 	// The files that the Go library wrote with each codec decode here. A file that is absent fails.
 	for (const char *name : {"go-deflate", "go-zstd", "go-lz4"}) {
-		std::vector<uint8_t> file = read_file(dir + "/" + name + ".imgpazer");
+		std::vector<uint8_t> file = read_file(dir + "/" + name + ".refimg");
 		CHECK(!file.empty());
 		ReaderOptions opt;
 		opt.codecs = binpazer_codecs();
@@ -117,5 +117,5 @@ int main(int argc, char **argv) {
 	std::vector<uint8_t> data;
 	CHECK(r.read_layer(0, data) == Status::Crc);
 
-	return finish_tests("imgpazer codecs");
+	return finish_tests("refimg codecs");
 }

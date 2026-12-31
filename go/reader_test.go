@@ -1,6 +1,6 @@
 // Tests of the errors of the reader.
 
-package imgpazer
+package refimg
 
 import (
 	"bytes"
@@ -68,7 +68,7 @@ func TestTileBlockErrors(t *testing.T) {
 		return d
 	}))
 	require.ErrorIs(t, err, ErrFormat, "the entry gives a plain block the predict filter")
-	_, err = readFirstTile(t, patchedFile(t, put64(tiles, 72)))
+	_, err = readFirstTile(t, patchedFile(t, put64(tiles, 80)))
 	require.ErrorIs(t, err, ErrFormat, "the entry names the Block Type Table")
 	_, err = readFirstTile(t, smallFile(t, critical, []byte{1, 2, 3}, critical, 1))
 	require.ErrorIs(t, err, ErrFormat, "the length is wrong")
@@ -230,7 +230,7 @@ func TestFilesThatAreNotImages(t *testing.T) {
 	assert.ErrorIs(t, err, ErrVersion)
 
 	file = writeExample(t)
-	put16(72, 9)(file)
+	put16(80, 9)(file)
 	_, err = openBytes(file, nil)
 	assert.ErrorIs(t, err, ErrFormat, "the first block is not the Block Type Table")
 }

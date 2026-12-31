@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-using namespace imgpazer;
+using namespace refimg;
 
 namespace {
 

@@ -1,6 +1,6 @@
 // Tests against the shared fixtures.
 
-package imgpazer
+package refimg
 
 import (
 	"bytes"
@@ -14,8 +14,8 @@ import (
 
 func TestExample(t *testing.T) {
 	file := writeExample(t)
-	require.Equal(t, readFixture(t, "example.imgpazer"), file)
-	require.Len(t, file, 448)
+	require.Equal(t, readFixture(t, "example.refimg"), file)
+	require.Len(t, file, 456)
 
 	r := mustOpen(t, file)
 	img := r.Image()
@@ -23,8 +23,8 @@ func TestExample(t *testing.T) {
 	assert.Equal(t, uint32(2), img.Height)
 	require.Len(t, img.Layers, 1)
 	assert.Equal(t, "mask", img.Layers[0].Name)
-	assert.Equal(t, uint64(208), r.TileOffset(0, 0, 0))
-	assert.Equal(t, uint64(232), r.DirectoryOffset())
+	assert.Equal(t, uint64(216), r.TileOffset(0, 0, 0))
+	assert.Equal(t, uint64(240), r.DirectoryOffset())
 	data, err := r.ReadLayer(0)
 	require.NoError(t, err)
 	assert.Equal(t, []byte{0x0D, 0x02}, data)
@@ -51,7 +51,7 @@ func checkSample(t *testing.T, file []byte, filter Filter) {
 	assert.Equal(t, r.TileOffset(maskLayer, 0, 0), r.TileOffset(aliasLayer, 0, 0))
 	assert.NotZero(t, r.TileOffset(maskLayer, 0, 0))
 
-	assert.Equal(t, "imgpazer sample", img.Attributes[0].Text())
+	assert.Equal(t, "refimg sample", img.Attributes[0].Text())
 	assert.Equal(t, []float64{2.2}, img.Attributes[1].F64s())
 	assert.Equal(t, []uint64{7}, img.Attributes[2].U64s())
 	assert.Equal(t, []int64{-3, 4}, img.Attributes[3].I64s())
@@ -74,10 +74,10 @@ func TestSampleMatchesTheFixtures(t *testing.T) {
 		codec  uint16
 		filter Filter
 	}{
-		{"sample.imgpazer", 0, FilterNone},
-		{"sample-stored.imgpazer", binpazer.CodecStored, FilterNone},
-		{"sample-predict.imgpazer", binpazer.CodecStored, FilterPredict},
-		{"sample-auto.imgpazer", binpazer.CodecStored, FilterAuto},
+		{"sample.refimg", 0, FilterNone},
+		{"sample-stored.refimg", binpazer.CodecStored, FilterNone},
+		{"sample-predict.refimg", binpazer.CodecStored, FilterPredict},
+		{"sample-auto.refimg", binpazer.CodecStored, FilterAuto},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			file := writeSample(t, tc.codec, tc.filter)
@@ -91,7 +91,7 @@ func TestSampleMatchesTheFixtures(t *testing.T) {
 func TestSampleToAStream(t *testing.T) {
 	var plain bytes.Buffer
 	writeSampleTo(t, &plain, nil, FilterAuto)
-	require.Len(t, readFixture(t, "sample.imgpazer"), plain.Len())
+	require.Len(t, readFixture(t, "sample.refimg"), plain.Len())
 	checkSample(t, plain.Bytes(), FilterNone)
 
 	var packed bytes.Buffer
@@ -104,18 +104,18 @@ func TestSampleToAStream(t *testing.T) {
 }
 
 func TestReadCppFixtures(t *testing.T) {
-	for _, name := range []string{"cpp-deflate.imgpazer", "cpp-zstd.imgpazer", "cpp-lz4.imgpazer"} {
+	for _, name := range []string{"cpp-deflate.refimg", "cpp-zstd.refimg", "cpp-lz4.refimg"} {
 		t.Run(name, func(t *testing.T) { checkSample(t, readFixture(t, name), FilterAuto) })
 	}
 }
 
 // The bytes of a codec depend on its library, so the fixtures are decoded and never compared.
 func TestGoCodecFixtures(t *testing.T) {
-	update := os.Getenv("IMGPAZER_UPDATE_GOLDEN") == "1"
+	update := os.Getenv("REFIMG_UPDATE_GOLDEN") == "1"
 	for name, codec := range map[string]uint16{
-		"go-deflate.imgpazer": binpazer.CodecDeflate,
-		"go-zstd.imgpazer":    binpazer.CodecZstd,
-		"go-lz4.imgpazer":     binpazer.CodecLZ4,
+		"go-deflate.refimg": binpazer.CodecDeflate,
+		"go-zstd.refimg":    binpazer.CodecZstd,
+		"go-lz4.refimg":     binpazer.CodecLZ4,
 	} {
 		t.Run(name, func(t *testing.T) {
 			file := writeSample(t, codec, FilterAuto)

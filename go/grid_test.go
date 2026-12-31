@@ -1,6 +1,6 @@
 // Tests of the tile geometry and the packing.
 
-package imgpazer
+package refimg
 
 import (
 	"fmt"

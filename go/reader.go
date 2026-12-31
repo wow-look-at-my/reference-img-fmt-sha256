@@ -1,6 +1,6 @@
 // The file reader.
 
-package imgpazer
+package refimg
 
 import (
 	"errors"
@@ -26,7 +26,7 @@ type ReaderOptions struct {
 	MaxAlloc int64
 }
 
-// Reader reads one imgpazer file. It is not safe for concurrent use.
+// Reader reads one refimg file. It is not safe for concurrent use.
 type Reader struct {
 	in              *inputReader
 	size            uint64
@@ -61,7 +61,7 @@ func (r *Reader) containerError(what string, err error) error {
 	case ioErr != nil,
 		errors.Is(err, binpazer.ErrTruncated),
 		errors.Is(err, binpazer.ErrCRCMismatch):
-		return fmt.Errorf("imgpazer: %s: %w", what, err)
+		return fmt.Errorf("refimg: %s: %w", what, err)
 	case errors.Is(err, binpazer.ErrBadMagic):
 		return fmt.Errorf("%w: %s: %w", ErrNotImage, what, err)
 	}
@@ -126,7 +126,7 @@ func (r *Reader) directoryType() (uint16, error) {
 		return 0, malformed("the Block Type Table has too many entries")
 	}
 	if r.r.Appendable() {
-		return 0, malformed("an imgpazer file is not appendable")
+		return 0, malformed("an refimg file is not appendable")
 	}
 	// A file that lost its end can still hold whole blocks, so the length in its header is the check.
 	if n := r.r.FileLength; n != binpazer.FileLengthUnknown && n != r.size {

@@ -1,6 +1,6 @@
-// imgpazer -- GLSL access to an imgpazer file. See SPEC.md, "GPU access".
+// refimg -- GLSL access to an refimg file. See SPEC.md, "GPU access".
 //
-// The file is an array of 32-bit words. Define IPZ_WORD(i) as an expression
+// The file is an array of 32-bit words. Define REFIMG_WORD(i) as an expression
 // that reads word i of the file, then include this text. It has no #version
 // line and no buffer declaration, so the same text compiles as GLSL ES, as
 // desktop GLSL and as Vulkan GLSL.
@@ -8,35 +8,35 @@
 // A shader trusts the file. Check a file from an unknown source with a CPU
 // library first. A shader reads only tiles that have no Compression Envelope.
 //
-// Define IPZ_ENCODE to get ipz_encode_word, and IPZ_FP64 to get the double
+// Define REFIMG_ENCODE to get refimg_encode_word, and REFIMG_FP64 to get the double
 // conversions on a target that has the double type.
-#ifndef IMGPAZER_GLSL
-#define IMGPAZER_GLSL
+#ifndef REFIMG_GLSL
+#define REFIMG_GLSL
 
-#ifndef IPZ_WORD
-#error define IPZ_WORD(i) before this file
+#ifndef REFIMG_WORD
+#error define REFIMG_WORD(i) before this file
 #endif
 
-const uint IPZ_OK = 0u;
-const uint IPZ_ERR_VERSION = 1u;   // the directory version is not supported
-const uint IPZ_ERR_FORMAT = 2u;    // a field breaks a rule of SPEC.md
-const uint IPZ_ERR_RANGE = 3u;     // no such layer, channel, tile or pixel
-const uint IPZ_ERR_TOO_LARGE = 4u; // an offset or a size does not fit this word arithmetic
-const uint IPZ_ERR_ENCODED = 5u;   // the tile is filtered, compressed or in large mode
+const uint REFIMG_OK = 0u;
+const uint REFIMG_ERR_VERSION = 1u;   // the directory version is not supported
+const uint REFIMG_ERR_FORMAT = 2u;    // a field breaks a rule of SPEC.md
+const uint REFIMG_ERR_RANGE = 3u;     // no such layer, channel, tile or pixel
+const uint REFIMG_ERR_TOO_LARGE = 4u; // an offset or a size does not fit this word arithmetic
+const uint REFIMG_ERR_ENCODED = 5u;   // the tile is filtered, compressed or in large mode
 
-const uint IPZ_PAD = 0u;
-const uint IPZ_UINT = 1u;
-const uint IPZ_SINT = 2u;
-const uint IPZ_UNORM = 3u;
-const uint IPZ_SNORM = 4u;
-const uint IPZ_FLOAT = 5u;
-const uint IPZ_UFLOAT = 6u;
+const uint REFIMG_PAD = 0u;
+const uint REFIMG_UINT = 1u;
+const uint REFIMG_SINT = 2u;
+const uint REFIMG_UNORM = 3u;
+const uint REFIMG_SNORM = 4u;
+const uint REFIMG_FLOAT = 5u;
+const uint REFIMG_UFLOAT = 6u;
 
-const uint IPZ_SATURATED = 0xFFFFFFFFu;
+const uint REFIMG_SATURATED = 0xFFFFFFFFu;
 // A tile for a shader holds less data than this, so each bit position fits a word.
-const uint IPZ_MAX_TILE_BYTES = 0x20000000u;
+const uint REFIMG_MAX_TILE_BYTES = 0x20000000u;
 
-struct IpzImage {
+struct RefimgImage {
 	uint status;
 	uint base; // word index of the Image Directory payload
 	uvec2 size;
@@ -46,7 +46,7 @@ struct IpzImage {
 	uint channel_stride;
 };
 
-struct IpzLayer {
+struct RefimgLayer {
 	uint status;
 	uint base;
 	ivec2 origin; // position on the canvas
@@ -61,7 +61,7 @@ struct IpzLayer {
 	uint bits_per_pixel;
 };
 
-struct IpzChannel {
+struct RefimgChannel {
 	uint status;
 	uint index;
 	uint type;
@@ -71,7 +71,7 @@ struct IpzChannel {
 	uint shift;  // bit offset of the channel in an interleaved pixel
 };
 
-struct IpzTile {
+struct RefimgTile {
 	uint status;
 	bool present;
 	uint data;    // word index of the tile data
@@ -81,7 +81,7 @@ struct IpzTile {
 };
 
 // The place of one channel in the data of one tile.
-struct IpzRun {
+struct RefimgRun {
 	uint data;
 	uint start; // byte offset of the first row
 	uint row_bytes;
@@ -92,54 +92,54 @@ struct IpzRun {
 
 // ---- Word arithmetic ----
 
-uint ipz_mul_sat(uint a, uint b) {
+uint refimg_mul_sat(uint a, uint b) {
 	uint hi;
 	uint lo;
 	umulExtended(a, b, hi, lo);
-	return hi != 0u ? IPZ_SATURATED : lo;
+	return hi != 0u ? REFIMG_SATURATED : lo;
 }
 
-uint ipz_add_sat(uint a, uint b) {
+uint refimg_add_sat(uint a, uint b) {
 	uint s = a + b;
-	return s < a ? IPZ_SATURATED : s;
+	return s < a ? REFIMG_SATURATED : s;
 }
 
-uint ipz_bytes(uint bits) {
+uint refimg_bytes(uint bits) {
 	return (bits >> 3u) + ((bits & 7u) != 0u ? 1u : 0u);
 }
 
-uvec2 ipz_mask(uint n) {
+uvec2 refimg_mask(uint n) {
 	if (n >= 64u) return uvec2(0xFFFFFFFFu);
 	if (n > 32u) return uvec2(0xFFFFFFFFu, (1u << (n - 32u)) - 1u);
 	if (n == 32u) return uvec2(0xFFFFFFFFu, 0u);
 	return uvec2((1u << n) - 1u, 0u);
 }
 
-uvec2 ipz_neg(uvec2 v) {
+uvec2 refimg_neg(uvec2 v) {
 	uvec2 r = ~v;
 	r.x += 1u;
 	if (r.x == 0u) r.y += 1u;
 	return r;
 }
 
-uvec2 ipz_shr1(uvec2 v) {
+uvec2 refimg_shr1(uvec2 v) {
 	return uvec2((v.x >> 1u) | (v.y << 31u), v.y >> 1u);
 }
 
-uvec2 ipz_min64(uvec2 a, uvec2 b) {
+uvec2 refimg_min64(uvec2 a, uvec2 b) {
 	bool less = a.y < b.y || (a.y == b.y && a.x < b.x);
 	return less ? a : b;
 }
 
 // Reads n bits. `bit` counts from the first bit of the word at `word`.
-uvec2 ipz_read_bits(uint word, uint bit, uint n) {
+uvec2 refimg_read_bits(uint word, uint bit, uint n) {
 	word += bit >> 5u;
 	bit &= 31u;
-	uint lo = IPZ_WORD(word) >> bit;
+	uint lo = REFIMG_WORD(word) >> bit;
 	uint hi = 0u;
 	uint have = 32u - bit;
 	if (have < n) {
-		uint next = IPZ_WORD(word + 1u);
+		uint next = REFIMG_WORD(word + 1u);
 		if (bit != 0u) {
 			lo |= next << have;
 			hi = next >> bit;
@@ -147,13 +147,13 @@ uvec2 ipz_read_bits(uint word, uint bit, uint n) {
 			hi = next;
 		}
 		have += 32u;
-		if (have < n) hi |= IPZ_WORD(word + 2u) << (32u - bit);
+		if (have < n) hi |= REFIMG_WORD(word + 2u) << (32u - bit);
 	}
-	return uvec2(lo, hi) & ipz_mask(n);
+	return uvec2(lo, hi) & refimg_mask(n);
 }
 
 // Takes n bits of a raw sample from bit `at`, n at most one word.
-uint ipz_extract(uvec2 v, uint at, uint n) {
+uint refimg_extract(uvec2 v, uint at, uint n) {
 	uint r;
 	if (at >= 32u) {
 		r = v.y >> (at - 32u);
@@ -167,38 +167,38 @@ uint ipz_extract(uvec2 v, uint at, uint n) {
 
 // ---- Image Directory ----
 
-uint ipz_channel_bits(IpzLayer L, uint index) {
+uint refimg_channel_bits(RefimgLayer L, uint index) {
 	uint rec = L.base + ((L.channels + index * L.channel_stride) >> 2u);
-	return IPZ_WORD(rec + 1u) >> 16u;
+	return REFIMG_WORD(rec + 1u) >> 16u;
 }
 
-uint ipz_channel_type(IpzLayer L, uint index) {
+uint refimg_channel_type(RefimgLayer L, uint index) {
 	uint rec = L.base + ((L.channels + index * L.channel_stride) >> 2u);
-	return IPZ_WORD(rec + 1u) & 0xFFFFu;
+	return REFIMG_WORD(rec + 1u) & 0xFFFFu;
 }
 
 // Reads the directory header. `directory_word` is the file offset of the directory payload divided by a set amount.
-IpzImage ipz_open(uint directory_word) {
-	uint sizes = IPZ_WORD(directory_word + 8u);
-	IpzImage img;
-	img.status = IPZ_OK;
+RefimgImage refimg_open(uint directory_word) {
+	uint sizes = REFIMG_WORD(directory_word + 8u);
+	RefimgImage img;
+	img.status = REFIMG_OK;
 	img.base = directory_word;
-	img.size = uvec2(IPZ_WORD(directory_word + 2u), IPZ_WORD(directory_word + 3u));
-	img.layer_count = IPZ_WORD(directory_word + 4u);
-	img.layers = IPZ_WORD(directory_word + 5u);
+	img.size = uvec2(REFIMG_WORD(directory_word + 2u), REFIMG_WORD(directory_word + 3u));
+	img.layer_count = REFIMG_WORD(directory_word + 4u);
+	img.layers = REFIMG_WORD(directory_word + 5u);
 	img.layer_stride = sizes & 0xFFFFu;
 	img.channel_stride = sizes >> 16u;
-	if ((IPZ_WORD(directory_word) & 0xFFFFu) != 1u) {
-		img.status = IPZ_ERR_VERSION;
+	if ((REFIMG_WORD(directory_word) & 0xFFFFu) != 1u) {
+		img.status = REFIMG_ERR_VERSION;
 	} else if (img.layer_stride < 56u || img.channel_stride < 24u ||
 	           ((img.layer_stride | img.channel_stride) & 7u) != 0u || (img.layers & 3u) != 0u) {
-		img.status = IPZ_ERR_FORMAT;
+		img.status = REFIMG_ERR_FORMAT;
 	}
 	return img;
 }
 
-IpzLayer ipz_layer(IpzImage img, uint index) {
-	IpzLayer L;
+RefimgLayer refimg_layer(RefimgImage img, uint index) {
+	RefimgLayer L;
 	L.status = img.status;
 	L.base = img.base;
 	L.origin = ivec2(0);
@@ -211,113 +211,113 @@ IpzLayer ipz_layer(IpzImage img, uint index) {
 	L.channel_stride = img.channel_stride;
 	L.tiles = 0u;
 	L.bits_per_pixel = 0u;
-	if (L.status != IPZ_OK) return L;
+	if (L.status != REFIMG_OK) return L;
 	if (index >= img.layer_count) {
-		L.status = IPZ_ERR_RANGE;
+		L.status = REFIMG_ERR_RANGE;
 		return L;
 	}
 	uint rec = img.base + ((img.layers + index * img.layer_stride) >> 2u);
-	L.planar = (IPZ_WORD(rec + 1u) & 1u) != 0u;
-	L.origin = ivec2(int(IPZ_WORD(rec + 2u)), int(IPZ_WORD(rec + 3u)));
-	L.size = uvec2(IPZ_WORD(rec + 4u), IPZ_WORD(rec + 5u));
-	L.tile_size = uvec2(IPZ_WORD(rec + 6u), IPZ_WORD(rec + 7u));
-	L.channel_count = IPZ_WORD(rec + 8u);
-	L.channels = IPZ_WORD(rec + 9u);
-	L.tiles = IPZ_WORD(rec + 10u);
+	L.planar = (REFIMG_WORD(rec + 1u) & 1u) != 0u;
+	L.origin = ivec2(int(REFIMG_WORD(rec + 2u)), int(REFIMG_WORD(rec + 3u)));
+	L.size = uvec2(REFIMG_WORD(rec + 4u), REFIMG_WORD(rec + 5u));
+	L.tile_size = uvec2(REFIMG_WORD(rec + 6u), REFIMG_WORD(rec + 7u));
+	L.channel_count = REFIMG_WORD(rec + 8u);
+	L.channels = REFIMG_WORD(rec + 9u);
+	L.tiles = REFIMG_WORD(rec + 10u);
 	if (L.tile_size.x == 0u || L.tile_size.y == 0u || L.channel_count == 0u || L.channel_count > 65535u ||
 	    (L.channels & 3u) != 0u || (L.tiles & 7u) != 0u) {
-		L.status = IPZ_ERR_FORMAT;
+		L.status = REFIMG_ERR_FORMAT;
 		L.tile_size = uvec2(1u);
 		L.channel_count = 0u;
 		return L;
 	}
 	L.tile_count = L.size / L.tile_size + uvec2(notEqual(L.size % L.tile_size, uvec2(0u)));
-	for (uint c = 0u; c < L.channel_count; ++c) L.bits_per_pixel += ipz_channel_bits(L, c);
+	for (uint c = 0u; c < L.channel_count; ++c) L.bits_per_pixel += refimg_channel_bits(L, c);
 	return L;
 }
 
-IpzChannel ipz_channel(IpzLayer L, uint index) {
-	IpzChannel C;
+RefimgChannel refimg_channel(RefimgLayer L, uint index) {
+	RefimgChannel C;
 	C.status = L.status;
 	C.index = index;
-	C.type = IPZ_PAD;
+	C.type = REFIMG_PAD;
 	C.bits = 1u;
 	C.flags = 0u;
 	C.fill = uvec2(0u);
 	C.shift = 0u;
-	if (C.status != IPZ_OK) return C;
+	if (C.status != REFIMG_OK) return C;
 	if (index >= L.channel_count) {
-		C.status = IPZ_ERR_RANGE;
+		C.status = REFIMG_ERR_RANGE;
 		return C;
 	}
 	uint rec = L.base + ((L.channels + index * L.channel_stride) >> 2u);
-	uint kind = IPZ_WORD(rec + 1u);
+	uint kind = REFIMG_WORD(rec + 1u);
 	C.type = kind & 0xFFFFu;
 	C.bits = kind >> 16u;
-	C.flags = IPZ_WORD(rec + 2u);
-	C.fill = uvec2(IPZ_WORD(rec + 4u), IPZ_WORD(rec + 5u));
-	if (C.type > IPZ_UFLOAT || C.bits == 0u || C.bits > 64u) {
-		C.status = IPZ_ERR_FORMAT;
-		C.type = IPZ_PAD;
+	C.flags = REFIMG_WORD(rec + 2u);
+	C.fill = uvec2(REFIMG_WORD(rec + 4u), REFIMG_WORD(rec + 5u));
+	if (C.type > REFIMG_UFLOAT || C.bits == 0u || C.bits > 64u) {
+		C.status = REFIMG_ERR_FORMAT;
+		C.type = REFIMG_PAD;
 		C.bits = 1u;
 		return C;
 	}
-	for (uint c = 0u; c < index; ++c) C.shift += ipz_channel_bits(L, c);
+	for (uint c = 0u; c < index; ++c) C.shift += refimg_channel_bits(L, c);
 	return C;
 }
 
 // The data size of a region of the layer in bytes, saturated.
-uint ipz_data_size(IpzLayer L, uvec2 size) {
-	if (!L.planar) return ipz_mul_sat(size.y, ipz_bytes(ipz_mul_sat(size.x, L.bits_per_pixel)));
+uint refimg_data_size(RefimgLayer L, uvec2 size) {
+	if (!L.planar) return refimg_mul_sat(size.y, refimg_bytes(refimg_mul_sat(size.x, L.bits_per_pixel)));
 	uint total = 0u;
 	for (uint c = 0u; c < L.channel_count; ++c) {
-		uint row = ipz_bytes(ipz_mul_sat(size.x, ipz_channel_bits(L, c)));
-		total = ipz_add_sat(total, ipz_mul_sat(size.y, row));
+		uint row = refimg_bytes(refimg_mul_sat(size.x, refimg_channel_bits(L, c)));
+		total = refimg_add_sat(total, refimg_mul_sat(size.y, row));
 	}
 	return total;
 }
 
-IpzTile ipz_tile(IpzLayer L, uvec2 t) {
-	IpzTile T;
+RefimgTile refimg_tile(RefimgLayer L, uvec2 t) {
+	RefimgTile T;
 	T.status = L.status;
 	T.present = false;
 	T.data = 0u;
 	T.origin = uvec2(0u);
 	T.size = uvec2(0u);
 	T.bytes = 0u;
-	if (T.status != IPZ_OK) return T;
+	if (T.status != REFIMG_OK) return T;
 	if (any(greaterThanEqual(t, L.tile_count))) {
-		T.status = IPZ_ERR_RANGE;
+		T.status = REFIMG_ERR_RANGE;
 		return T;
 	}
 	T.origin = t * L.tile_size;
 	T.size = min(L.tile_size, L.size - T.origin);
-	T.bytes = ipz_data_size(L, T.size);
+	T.bytes = refimg_data_size(L, T.size);
 	uint entry = L.base + ((L.tiles + 8u * (t.y * L.tile_count.x + t.x)) >> 2u);
-	uint at = IPZ_WORD(entry);
-	if (IPZ_WORD(entry + 1u) != 0u) {
-		T.status = IPZ_ERR_TOO_LARGE;
+	uint at = REFIMG_WORD(entry);
+	if (REFIMG_WORD(entry + 1u) != 0u) {
+		T.status = REFIMG_ERR_TOO_LARGE;
 		return T;
 	}
 	if (at == 0u) return T;
 	uint used = at & 7u;
 	at &= ~7u;
 	if (used > 1u || at == 0u) {
-		T.status = IPZ_ERR_FORMAT;
+		T.status = REFIMG_ERR_FORMAT;
 		return T;
 	}
 	uint block = at >> 2u;
-	uint flags = IPZ_WORD(block) >> 16u;
+	uint flags = REFIMG_WORD(block) >> 16u;
 	if ((flags & 0x14u) != 0u || used != 0u) {
-		T.status = IPZ_ERR_ENCODED;
+		T.status = REFIMG_ERR_ENCODED;
 		return T;
 	}
-	if (T.bytes >= IPZ_MAX_TILE_BYTES) {
-		T.status = IPZ_ERR_TOO_LARGE;
+	if (T.bytes >= REFIMG_MAX_TILE_BYTES) {
+		T.status = REFIMG_ERR_TOO_LARGE;
 		return T;
 	}
-	if (IPZ_WORD(block + 1u) != T.bytes) {
-		T.status = IPZ_ERR_FORMAT;
+	if (REFIMG_WORD(block + 1u) != T.bytes) {
+		T.status = REFIMG_ERR_FORMAT;
 		return T;
 	}
 	T.present = true;
@@ -325,49 +325,49 @@ IpzTile ipz_tile(IpzLayer L, uvec2 t) {
 	return T;
 }
 
-IpzRun ipz_run(IpzLayer L, IpzChannel C, IpzTile T) {
-	IpzRun R;
+RefimgRun refimg_run(RefimgLayer L, RefimgChannel C, RefimgTile T) {
+	RefimgRun R;
 	R.data = T.data;
 	R.start = 0u;
 	R.bits = C.bits;
 	if (L.planar) {
-		for (uint c = 0u; c < C.index; ++c) R.start += T.size.y * ipz_bytes(T.size.x * ipz_channel_bits(L, c));
+		for (uint c = 0u; c < C.index; ++c) R.start += T.size.y * refimg_bytes(T.size.x * refimg_channel_bits(L, c));
 		R.unit_bits = C.bits;
 		R.shift = 0u;
 	} else {
 		R.unit_bits = L.bits_per_pixel;
 		R.shift = C.shift;
 	}
-	R.row_bytes = ipz_bytes(T.size.x * R.unit_bits);
+	R.row_bytes = refimg_bytes(T.size.x * R.unit_bits);
 	return R;
 }
 
 // The raw sample of pixel p of the tile.
-uvec2 ipz_run_read(IpzRun R, uvec2 p) {
+uvec2 refimg_run_read(RefimgRun R, uvec2 p) {
 	uint bit = 8u * (R.start + p.y * R.row_bytes) + p.x * R.unit_bits + R.shift;
-	return ipz_read_bits(R.data, bit, R.bits);
+	return refimg_read_bits(R.data, bit, R.bits);
 }
 
 // Reads the raw sample of layer pixel p into `raw`. An absent tile gives the fill, and so does each error.
-uint ipz_sample(IpzLayer L, IpzChannel C, ivec2 p, out uvec2 raw) {
+uint refimg_sample(RefimgLayer L, RefimgChannel C, ivec2 p, out uvec2 raw) {
 	raw = C.fill;
-	if (C.status != IPZ_OK) return C.status;
-	if (p.x < 0 || p.y < 0 || uint(p.x) >= L.size.x || uint(p.y) >= L.size.y) return IPZ_ERR_RANGE;
+	if (C.status != REFIMG_OK) return C.status;
+	if (p.x < 0 || p.y < 0 || uint(p.x) >= L.size.x || uint(p.y) >= L.size.y) return REFIMG_ERR_RANGE;
 	uvec2 q = uvec2(p);
-	IpzTile T = ipz_tile(L, q / L.tile_size);
-	if (T.status != IPZ_OK || !T.present) return T.status;
-	raw = ipz_run_read(ipz_run(L, C, T), q - T.origin);
-	return IPZ_OK;
+	RefimgTile T = refimg_tile(L, q / L.tile_size);
+	if (T.status != REFIMG_OK || !T.present) return T.status;
+	raw = refimg_run_read(refimg_run(L, C, T), q - T.origin);
+	return REFIMG_OK;
 }
 
 // ---- Sample values ----
 
-float ipz_u64_to_float(uvec2 v) {
+float refimg_u64_to_float(uvec2 v) {
 	return float(v.y) * 4294967296.0 + float(v.x);
 }
 
 // Rounds half away from zero.
-float ipz_round(float v) {
+float refimg_round(float v) {
 	float a = abs(v);
 	float f = floor(a);
 	if (a - f >= 0.5) f += 1.0;
@@ -375,25 +375,25 @@ float ipz_round(float v) {
 }
 
 // A whole number that is not negative, clamped to the width of a raw sample.
-uvec2 ipz_float_to_u64(float v) {
+uvec2 refimg_float_to_u64(float v) {
 	if (!(v > 0.0)) return uvec2(0u);
 	if (v >= 18446744073709551616.0) return uvec2(0xFFFFFFFFu);
 	float hi = floor(v / 4294967296.0);
 	return uvec2(uint(v - hi * 4294967296.0), uint(hi));
 }
 
-bool ipz_negative(uvec2 raw, uint n) {
+bool refimg_negative(uvec2 raw, uint n) {
 	if (n > 32u) return ((raw.y >> (n - 33u)) & 1u) != 0u;
 	return ((raw.x >> (n - 1u)) & 1u) != 0u;
 }
 
-float ipz_signed_to_float(uvec2 raw, uint n) {
-	if (!ipz_negative(raw, n)) return ipz_u64_to_float(raw);
-	return -ipz_u64_to_float(ipz_neg(raw | ~ipz_mask(n)));
+float refimg_signed_to_float(uvec2 raw, uint n) {
+	if (!refimg_negative(raw, n)) return refimg_u64_to_float(raw);
+	return -refimg_u64_to_float(refimg_neg(raw | ~refimg_mask(n)));
 }
 
 // A float with a 5-bit exponent and k mantissa bits.
-float ipz_small_float_decode(uint raw, uint k, bool has_sign) {
+float refimg_small_float_decode(uint raw, uint k, bool has_sign) {
 	uint m = raw & ((1u << k) - 1u);
 	uint e = (raw >> k) & 31u;
 	bool neg = has_sign && ((raw >> (k + 5u)) & 1u) != 0u;
@@ -409,7 +409,7 @@ float ipz_small_float_decode(uint raw, uint k, bool has_sign) {
 }
 
 // Rounds to nearest, ties to even. A value past the largest finite one gives infinity.
-uint ipz_small_float_encode(float v, uint k, bool has_sign) {
+uint refimg_small_float_encode(float v, uint k, bool has_sign) {
 	uint bits = floatBitsToUint(v);
 	uint sign = bits >> 31u;
 	uint exponent = (bits >> 23u) & 0xFFu;
@@ -444,7 +444,7 @@ uint ipz_small_float_encode(float v, uint k, bool has_sign) {
 }
 
 // The value of a binary64 sample, rounded to a float.
-float ipz_double_bits_to_float(uvec2 raw) {
+float refimg_double_bits_to_float(uvec2 raw) {
 	uint m = raw.y & 0xFFFFFu;
 	int e = int((raw.y >> 20u) & 0x7FFu);
 	float v;
@@ -462,7 +462,7 @@ float ipz_double_bits_to_float(uvec2 raw) {
 }
 
 // The bits of the binary64 number that equals v.
-uvec2 ipz_float_to_double_bits(float v) {
+uvec2 refimg_float_to_double_bits(float v) {
 	uint bits = floatBitsToUint(v);
 	uint sign = bits & 0x80000000u;
 	uint exponent = (bits >> 23u) & 0xFFu;
@@ -478,86 +478,86 @@ uvec2 ipz_float_to_double_bits(float v) {
 }
 
 // The value of a raw sample as a float. A float holds less than a wide sample: use the raw bits when each bit counts.
-float ipz_to_float(IpzChannel C, uvec2 raw) {
+float refimg_to_float(RefimgChannel C, uvec2 raw) {
 	uint n = C.bits;
-	if (C.type == IPZ_UINT) return ipz_u64_to_float(raw);
-	if (C.type == IPZ_SINT) return ipz_signed_to_float(raw, n);
-	if (C.type == IPZ_UNORM) return min(ipz_u64_to_float(raw) / ipz_u64_to_float(ipz_mask(n)), 1.0);
-	if (C.type == IPZ_SNORM) {
-		return clamp(ipz_signed_to_float(raw, n) / ipz_u64_to_float(ipz_mask(n - 1u)), -1.0, 1.0);
+	if (C.type == REFIMG_UINT) return refimg_u64_to_float(raw);
+	if (C.type == REFIMG_SINT) return refimg_signed_to_float(raw, n);
+	if (C.type == REFIMG_UNORM) return min(refimg_u64_to_float(raw) / refimg_u64_to_float(refimg_mask(n)), 1.0);
+	if (C.type == REFIMG_SNORM) {
+		return clamp(refimg_signed_to_float(raw, n) / refimg_u64_to_float(refimg_mask(n - 1u)), -1.0, 1.0);
 	}
-	if (C.type == IPZ_FLOAT) {
-		if (n == 16u) return ipz_small_float_decode(raw.x, 10u, true);
+	if (C.type == REFIMG_FLOAT) {
+		if (n == 16u) return refimg_small_float_decode(raw.x, 10u, true);
 		if (n == 32u) return uintBitsToFloat(raw.x);
-		return ipz_double_bits_to_float(raw);
+		return refimg_double_bits_to_float(raw);
 	}
-	if (C.type == IPZ_UFLOAT) return ipz_small_float_decode(raw.x, n - 5u, false);
+	if (C.type == REFIMG_UFLOAT) return refimg_small_float_decode(raw.x, n - 5u, false);
 	return 0.0;
 }
 
 // The low word of an integer sample, with the sign of a `sint` extended.
-int ipz_to_int(IpzChannel C, uvec2 raw) {
-	if (C.type == IPZ_SINT && C.bits < 32u && ipz_negative(raw, C.bits)) return int(raw.x | ~ipz_mask(C.bits).x);
+int refimg_to_int(RefimgChannel C, uvec2 raw) {
+	if (C.type == REFIMG_SINT && C.bits < 32u && refimg_negative(raw, C.bits)) return int(raw.x | ~refimg_mask(C.bits).x);
 	return int(raw.x);
 }
 
 // The raw sample nearest to v. An integer type rounds half away from zero and clamps to its range.
-uvec2 ipz_from_float(IpzChannel C, float v) {
+uvec2 refimg_from_float(RefimgChannel C, float v) {
 	uint n = C.bits;
-	uvec2 mask = ipz_mask(n);
+	uvec2 mask = refimg_mask(n);
 	bool is_nan = !(v == v);
-	if (C.type == IPZ_UINT) {
+	if (C.type == REFIMG_UINT) {
 		if (!(v > 0.0)) return uvec2(0u);
-		return ipz_min64(ipz_float_to_u64(ipz_round(v)), mask);
+		return refimg_min64(refimg_float_to_u64(refimg_round(v)), mask);
 	}
-	if (C.type == IPZ_SINT) {
+	if (C.type == REFIMG_SINT) {
 		if (is_nan) return uvec2(0u);
-		float r = ipz_round(v);
-		uvec2 top = ipz_shr1(mask);
-		uvec2 mag = ipz_float_to_u64(abs(r));
-		if (r >= 0.0) return ipz_min64(mag, top);
-		return ipz_neg(ipz_min64(mag, ipz_neg(~top))) & mask;
+		float r = refimg_round(v);
+		uvec2 top = refimg_shr1(mask);
+		uvec2 mag = refimg_float_to_u64(abs(r));
+		if (r >= 0.0) return refimg_min64(mag, top);
+		return refimg_neg(refimg_min64(mag, refimg_neg(~top))) & mask;
 	}
-	if (C.type == IPZ_UNORM) {
+	if (C.type == REFIMG_UNORM) {
 		if (!(v > 0.0)) return uvec2(0u);
 		if (v >= 1.0) return mask;
-		return ipz_min64(ipz_float_to_u64(ipz_round(v * ipz_u64_to_float(mask))), mask);
+		return refimg_min64(refimg_float_to_u64(refimg_round(v * refimg_u64_to_float(mask))), mask);
 	}
-	if (C.type == IPZ_SNORM) {
+	if (C.type == REFIMG_SNORM) {
 		if (is_nan) return uvec2(0u);
-		uvec2 top = ipz_shr1(mask);
-		float r = ipz_round(clamp(v, -1.0, 1.0) * ipz_u64_to_float(top));
-		uvec2 mag = ipz_min64(ipz_float_to_u64(abs(r)), top);
-		return r >= 0.0 ? mag : ipz_neg(mag) & mask;
+		uvec2 top = refimg_shr1(mask);
+		float r = refimg_round(clamp(v, -1.0, 1.0) * refimg_u64_to_float(top));
+		uvec2 mag = refimg_min64(refimg_float_to_u64(abs(r)), top);
+		return r >= 0.0 ? mag : refimg_neg(mag) & mask;
 	}
-	if (C.type == IPZ_FLOAT) {
-		if (n == 16u) return uvec2(ipz_small_float_encode(v, 10u, true), 0u);
+	if (C.type == REFIMG_FLOAT) {
+		if (n == 16u) return uvec2(refimg_small_float_encode(v, 10u, true), 0u);
 		if (n == 32u) return uvec2(floatBitsToUint(v), 0u);
-		return ipz_float_to_double_bits(v);
+		return refimg_float_to_double_bits(v);
 	}
-	if (C.type == IPZ_UFLOAT) return uvec2(ipz_small_float_encode(v, n - 5u, false), 0u);
+	if (C.type == REFIMG_UFLOAT) return uvec2(refimg_small_float_encode(v, n - 5u, false), 0u);
 	return uvec2(0u);
 }
 
-#ifdef IPZ_FP64
+#ifdef REFIMG_FP64
 
-double ipz_u64_to_double(uvec2 v) {
+double refimg_u64_to_double(uvec2 v) {
 	return double(v.y) * 4294967296.0LF + double(v.x);
 }
 
-double ipz_signed_to_double(uvec2 raw, uint n) {
-	if (!ipz_negative(raw, n)) return ipz_u64_to_double(raw);
-	return -ipz_u64_to_double(ipz_neg(raw | ~ipz_mask(n)));
+double refimg_signed_to_double(uvec2 raw, uint n) {
+	if (!refimg_negative(raw, n)) return refimg_u64_to_double(raw);
+	return -refimg_u64_to_double(refimg_neg(raw | ~refimg_mask(n)));
 }
 
-uvec2 ipz_double_to_u64(double v) {
+uvec2 refimg_double_to_u64(double v) {
 	if (!(v > 0.0LF)) return uvec2(0u);
 	if (v >= 18446744073709551616.0LF) return uvec2(0xFFFFFFFFu);
 	double hi = floor(v / 4294967296.0LF);
 	return uvec2(uint(v - hi * 4294967296.0LF), uint(hi));
 }
 
-double ipz_round_double(double v) {
+double refimg_round_double(double v) {
 	double a = abs(v);
 	double f = floor(a);
 	if (a - f >= 0.5LF) f += 1.0LF;
@@ -565,67 +565,67 @@ double ipz_round_double(double v) {
 }
 
 // The value of a raw sample as a double.
-double ipz_to_double(IpzChannel C, uvec2 raw) {
+double refimg_to_double(RefimgChannel C, uvec2 raw) {
 	uint n = C.bits;
-	if (C.type == IPZ_UINT) return ipz_u64_to_double(raw);
-	if (C.type == IPZ_SINT) return ipz_signed_to_double(raw, n);
-	if (C.type == IPZ_UNORM) return min(ipz_u64_to_double(raw) / ipz_u64_to_double(ipz_mask(n)), 1.0LF);
-	if (C.type == IPZ_SNORM) {
-		return clamp(ipz_signed_to_double(raw, n) / ipz_u64_to_double(ipz_mask(n - 1u)), -1.0LF, 1.0LF);
+	if (C.type == REFIMG_UINT) return refimg_u64_to_double(raw);
+	if (C.type == REFIMG_SINT) return refimg_signed_to_double(raw, n);
+	if (C.type == REFIMG_UNORM) return min(refimg_u64_to_double(raw) / refimg_u64_to_double(refimg_mask(n)), 1.0LF);
+	if (C.type == REFIMG_SNORM) {
+		return clamp(refimg_signed_to_double(raw, n) / refimg_u64_to_double(refimg_mask(n - 1u)), -1.0LF, 1.0LF);
 	}
-	if (C.type == IPZ_FLOAT && n == 64u) return packDouble2x32(raw);
-	return double(ipz_to_float(C, raw));
+	if (C.type == REFIMG_FLOAT && n == 64u) return packDouble2x32(raw);
+	return double(refimg_to_float(C, raw));
 }
 
 // The raw sample nearest to v.
-uvec2 ipz_from_double(IpzChannel C, double v) {
+uvec2 refimg_from_double(RefimgChannel C, double v) {
 	uint n = C.bits;
-	uvec2 mask = ipz_mask(n);
+	uvec2 mask = refimg_mask(n);
 	bool is_nan = !(v == v);
-	if (C.type == IPZ_UINT) {
+	if (C.type == REFIMG_UINT) {
 		if (!(v > 0.0LF)) return uvec2(0u);
-		return ipz_min64(ipz_double_to_u64(ipz_round_double(v)), mask);
+		return refimg_min64(refimg_double_to_u64(refimg_round_double(v)), mask);
 	}
-	if (C.type == IPZ_SINT) {
+	if (C.type == REFIMG_SINT) {
 		if (is_nan) return uvec2(0u);
-		double r = ipz_round_double(v);
-		uvec2 top = ipz_shr1(mask);
-		uvec2 mag = ipz_double_to_u64(abs(r));
-		if (r >= 0.0LF) return ipz_min64(mag, top);
-		return ipz_neg(ipz_min64(mag, ipz_neg(~top))) & mask;
+		double r = refimg_round_double(v);
+		uvec2 top = refimg_shr1(mask);
+		uvec2 mag = refimg_double_to_u64(abs(r));
+		if (r >= 0.0LF) return refimg_min64(mag, top);
+		return refimg_neg(refimg_min64(mag, refimg_neg(~top))) & mask;
 	}
-	if (C.type == IPZ_UNORM) {
+	if (C.type == REFIMG_UNORM) {
 		if (!(v > 0.0LF)) return uvec2(0u);
 		if (v >= 1.0LF) return mask;
-		return ipz_min64(ipz_double_to_u64(ipz_round_double(v * ipz_u64_to_double(mask))), mask);
+		return refimg_min64(refimg_double_to_u64(refimg_round_double(v * refimg_u64_to_double(mask))), mask);
 	}
-	if (C.type == IPZ_SNORM) {
+	if (C.type == REFIMG_SNORM) {
 		if (is_nan) return uvec2(0u);
-		uvec2 top = ipz_shr1(mask);
-		double r = ipz_round_double(clamp(v, -1.0LF, 1.0LF) * ipz_u64_to_double(top));
-		uvec2 mag = ipz_min64(ipz_double_to_u64(abs(r)), top);
-		return r >= 0.0LF ? mag : ipz_neg(mag) & mask;
+		uvec2 top = refimg_shr1(mask);
+		double r = refimg_round_double(clamp(v, -1.0LF, 1.0LF) * refimg_u64_to_double(top));
+		uvec2 mag = refimg_min64(refimg_double_to_u64(abs(r)), top);
+		return r >= 0.0LF ? mag : refimg_neg(mag) & mask;
 	}
-	if (C.type == IPZ_FLOAT && n == 64u) return unpackDouble2x32(v);
-	return ipz_from_float(C, float(v));
+	if (C.type == REFIMG_FLOAT && n == 64u) return unpackDouble2x32(v);
+	return refimg_from_float(C, float(v));
 }
 
-#endif // IPZ_FP64
+#endif // REFIMG_FP64
 
 // ---- Tile data from a shader ----
 
-#ifdef IPZ_ENCODE
+#ifdef REFIMG_ENCODE
 
 // The caller defines this: the raw sample of a channel at a layer pixel.
-uvec2 ipz_source(uint channel, ivec2 p);
+uvec2 refimg_source(uint channel, ivec2 p);
 
 // Builds word `word_index` of the data of a tile. Each word depends on no other word, so one invocation
 // writes one word and no invocations touch the same memory.
-uint ipz_encode_word(IpzLayer L, IpzTile T, uint word_index) {
+uint refimg_encode_word(RefimgLayer L, RefimgTile T, uint word_index) {
 	uint result = 0u;
 	uint first = word_index * 32u;
 	uint total = T.bytes * 8u;
-	if (T.bytes >= IPZ_MAX_TILE_BYTES || first >= total) return 0u;
+	if (T.bytes >= REFIMG_MAX_TILE_BYTES || first >= total) return 0u;
 	uint left = min(32u, total - first);
 	uint pos = first;
 	while (left > 0u) {
@@ -636,15 +636,15 @@ uint ipz_encode_word(IpzLayer L, IpzTile T, uint word_index) {
 		uint chan = 0u;
 		if (L.planar) {
 			for (uint c = 0u; c < L.channel_count; ++c) {
-				unit = ipz_channel_bits(L, c);
-				row_bytes = ipz_bytes(T.size.x * unit);
+				unit = refimg_channel_bits(L, c);
+				row_bytes = refimg_bytes(T.size.x * unit);
 				uint plane = T.size.y * row_bytes;
 				chan = c;
 				if (byte_at < start + plane) break;
 				start += plane;
 			}
 		} else {
-			row_bytes = ipz_bytes(T.size.x * unit);
+			row_bytes = refimg_bytes(T.size.x * unit);
 		}
 		uint row = (byte_at - start) / row_bytes;
 		uint row_bit = pos - 8u * (start + row * row_bytes);
@@ -658,7 +658,7 @@ uint ipz_encode_word(IpzLayer L, IpzTile T, uint word_index) {
 			uint shift = 0u;
 			if (!L.planar) {
 				for (uint c = 0u; c < L.channel_count; ++c) {
-					bits = ipz_channel_bits(L, c);
+					bits = refimg_channel_bits(L, c);
 					chan = c;
 					if (unit_bit < shift + bits) break;
 					shift += bits;
@@ -666,9 +666,9 @@ uint ipz_encode_word(IpzLayer L, IpzTile T, uint word_index) {
 			}
 			uint at = unit_bit - shift;
 			take = min(left, bits - at);
-			if (ipz_channel_type(L, chan) != IPZ_PAD) {
-				uvec2 raw = ipz_source(chan, ivec2(T.origin + uvec2(px, row)));
-				result |= ipz_extract(raw, at, take) << (pos - first);
+			if (refimg_channel_type(L, chan) != REFIMG_PAD) {
+				uvec2 raw = refimg_source(chan, ivec2(T.origin + uvec2(px, row)));
+				result |= refimg_extract(raw, at, take) << (pos - first);
 			}
 		}
 		pos += take;
@@ -677,6 +677,6 @@ uint ipz_encode_word(IpzLayer L, IpzTile T, uint word_index) {
 	return result;
 }
 
-#endif // IPZ_ENCODE
+#endif // REFIMG_ENCODE
 
-#endif // IMGPAZER_GLSL
+#endif // REFIMG_GLSL

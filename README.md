@@ -1,6 +1,6 @@
 # reference-img-fmt
 
-**imgpazer** -- an image format in the spirit of OpenEXR, without its floor on sample formats. A file holds any number of named layers. A layer holds any number of named channels, and each channel selects its own type and its own width, down to a single bit.
+**reference-img-fmt** -- an image format in the spirit of OpenEXR, without its floor on sample formats. A file holds any number of named layers. A layer holds any number of named channels, and each channel selects its own type and its own width, down to a single bit.
 
 See **[SPEC.md](./SPEC.md)** for the format. The file is a [binpazer](https://github.com/wow-look-at-my/bin-file-fmt) container, so every binpazer tool walks it.
 
@@ -87,8 +87,8 @@ All CPU implementations write byte-identical files. Each one checks its writer a
 ## C++
 
 ```cpp
-#include "imgpazer.hpp"
-using namespace imgpazer;
+#include "refimg.hpp"
+using namespace refimg;
 
 Image img;
 img.width = 1920;
@@ -118,7 +118,6 @@ double red = to_double(r.image().layers[0].channels[0], g.get(data.data(), 0, x,
 
 ```cpp
 WriterOptions opt;
-opt.codec = binpazer::codec::Zstd;            // the predict filter comes with it
 opt.codec = binpazer::codec::Zstd;            // each tile takes the filter when it helps
 opt.codecs = binpazer_codecs();
 Writer w(file.writer(), img, opt, file.seeker());
@@ -128,38 +127,37 @@ Build with `-O3`. The filter is plain loops that the compiler turns into vector 
 
 ## GPU
 
-`gpu/imgpazer.glsl` reads a file through an array of 32-bit words. Upload the file as it is, define one macro, and paste the library into the shader:
+`gpu/refimg.glsl` reads a file through an array of 32-bit words. Upload the file as it is, define one macro, and paste the library into the shader:
 
 ```glsl
 layout(std430, binding = 0) readonly buffer File { uint words[]; } file;
-#define IPZ_WORD(i) file.words[i]
-#include "imgpazer.glsl"
+#define REFIMG_WORD(i) file.words[i]
+#include "refimg.glsl"
 
-IpzImage   img = ipz_open(directory_offset / 4u);   // Reader::directory_offset()
-IpzLayer   L   = ipz_layer(img, 0u);
-IpzChannel C   = ipz_channel(L, 3u);
+RefimgImage   img = refimg_open(directory_offset / 4u);   // Reader::directory_offset()
+RefimgLayer   L   = refimg_layer(img, 0u);
+RefimgChannel C   = refimg_channel(L, 3u);
 uvec2 raw;                                           // low word, high word
-uint status = ipz_sample(L, C, pixel, raw);
-float value = ipz_to_float(C, raw);
+uint status = refimg_sample(L, C, pixel, raw);
+float value = refimg_to_float(C, raw);
 ```
 
-With `IPZ_ENCODE`, `ipz_encode_word` builds one word of tile data per invocation, so a compute shader writes a tile with no data race. The host first writes the file with the tiles present and zero, then the shader fills them. `IPZ_FP64` adds the double conversions.
+With `REFIMG_ENCODE`, `refimg_encode_word` builds one word of tile data per invocation, so a compute shader writes a tile with no data race. The host first writes the file with the tiles present and zero, then the shader fills them. `REFIMG_FP64` adds the double conversions.
 
 A shader reads tiles that have no Compression Envelope. It reports any other tile with a status code and never guesses.
 
 ## Go
 
 ```go
-opt := &imgpazer.WriterOptions{Codec: binpazer.CodecZstd}  // the predict filter comes with it
-opt := &imgpazer.WriterOptions{Codec: binpazer.CodecZstd}  // each tile takes the filter when it helps
-w, _ := imgpazer.NewWriter(f, img, opt)          // f is an io.Writer, and an io.Seeker when it can be
+opt := &refimg.WriterOptions{Codec: binpazer.CodecZstd}  // each tile takes the filter when it helps
+w, _ := refimg.NewWriter(f, img, opt)          // f is an io.Writer, and an io.Seeker when it can be
 w.WriteLayer(0, pixels, true)
 w.Finish()
 
-r, _ := imgpazer.NewReader(ra, size, nil)        // an io.ReaderAt: a file, an mmap, a bytes.Reader
+r, _ := refimg.NewReader(ra, size, nil)        // an io.ReaderAt: a file, an mmap, a bytes.Reader
 data, _ := r.ReadLayer(0)
-g := imgpazer.NewGrid(&r.Image().Layers[0], 1920, 1080)
-red := imgpazer.ToFloat64(r.Image().Layers[0].Channels[0], g.Get(data, 0, x, y))
+g := refimg.NewGrid(&r.Image().Layers[0], 1920, 1080)
+red := refimg.ToFloat64(r.Image().Layers[0].Channels[0], g.Get(data, 0, x, y))
 ```
 
 ## Tests
