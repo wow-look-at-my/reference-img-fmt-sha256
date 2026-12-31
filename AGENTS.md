@@ -10,7 +10,7 @@ A change to writer bytes changes every writer and the fixtures in one commit: `m
 
 | Fixture | Written by | Checked how |
 |---|---|---|
-| `example.refimg` and `sample*.refimg` | `cpp/gen.cpp` | each writer reproduces the bytes |
+| `example.refimg`, `sample*.refimg` and `blocks-rans.refimg` | `cpp/gen.cpp` | each writer reproduces the bytes |
 | `cpp-*.refimg` | `cpp/gen.cpp`, with the system codec libraries | Go decodes them |
 | `go-*.refimg` | the Go tests, with `REFIMG_UPDATE_GOLDEN=1` | C++ decodes them |
 
@@ -45,8 +45,9 @@ Anything one CPU implementation can express. The other one must. The reader of e
 | raw sample to number | `to_double` / `from_double` | `ToFloat64` / `FromFloat64` |
 | directory codec | `build_directory` / `parse_directory` | `BuildDirectory` / `ParseDirectory` |
 | predict filter | `predict_encode` / `predict_decode` / `predict_size` | `PredictEncode` / `PredictDecode` / `PredictSize` |
+| rANS filter | `rans_encode` / `rans_decode` | `RansEncode` / `RansDecode` |
 
-The GLSL library has the read path, the conversions (`refimg_to_float`, `refimg_from_float`, and the double forms), and `refimg_encode_word`. It has no container code: the host finds the directory and passes its offset.
+The GLSL library has the read path, the conversions (`refimg_to_float`, `refimg_from_float`, and the double forms), `refimg_encode_word`, and the rANS decoder `refimg_rans_stream`. It has no container code: the host finds the directory and passes its offset.
 
 ## Invariants worth knowing
 
@@ -54,6 +55,8 @@ The GLSL library has the read path, the conversions (`refimg_to_float`, `refimg_
 - **Every untrusted size is checked before an allocation.** A tile length is compared with the size that the directory implies. `max_alloc` bounds a tile, a layer and the directory.
 - **A failed tile read leaves the reader usable.** The C++ reader clears the sticky error of the binpazer reader after it reports it.
 - **The predict filter is part of the byte contract.** Each row takes the predictor with the lowest cost, with ties to the lowest id, so every writer selects the same one. `naive_predict` in `cpp/test.cpp` is a plain transcription of SPEC.md. The fast code must equal it. `sample-predict.refimg` pins the bytes across implementations.
+- **The rANS filter is part of the byte contract too.** The predictor of each block and the frequency tables follow the rules of SPEC.md, so every writer gives the same streams. `naive_rans` in `cpp/test.cpp` is a plain transcription of the decoder of SPEC.md. It must read what the fast code writes. `sample-rans.refimg` pins the bytes across implementations.
+- **A rANS stream reads nothing outside its block.** Prediction and contexts stop at the edge of a block, and after the first row a context uses the row above alone. That is what lets a shader decode one stream in each invocation, and what lets the C++ reader run several streams side by side. A change that reaches across a block breaks both.
 - **The filter never costs space.** The filter flag is per tile, in the low bits of the tile table entry. With the automatic policy and a codec, a writer encodes each tile both ways and keeps the smaller block. A tie goes to no filter. `test_codec` fails when that gives a larger file than the codec alone on any content of `cpp/content.hpp` and `cpp/gbuffer.hpp`. When the gain on the noisy content drops. `make -C cpp bench` prints the README tables.
 - **The caller clears unused bits.** `write_tile` and `WriteTile` store the bytes they get. Padding bits and `pad` channels that are not 0 survive in a plain tile. They are lost in a filtered one, so with the automatic policy the result depends on which block was smaller. A fix belongs in both writers at once.
 - **A truncated file is an error.** The reader compares the input size with the file length of the header. Without that, a file that lost its index or its footer still reads.

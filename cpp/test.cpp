@@ -107,7 +107,7 @@ Layer random_layer(Rng &rng, bool allow_empty) {
 		l.tile_height = uint32_t(rng.below(9)) + 1;
 	}
 	l.planar = rng.below(2) == 1;
-	l.filter = Filter(rng.below(2));
+	l.filter = Filter(rng.below(3));
 	size_t nc = size_t(rng.below(6)) + 1;
 	for (size_t c = 0; c < nc; ++c) {
 		Channel ch;
@@ -408,6 +408,21 @@ void test_sample(const std::string &dir) {
 	check_sample(plain, Filter::None);
 	check_sample(stored, Filter::None);
 	check_sample(predicted, Filter::Predict);
+	std::vector<uint8_t> entropy = fixture::write_sample(0, Filter::Rans);
+	CHECK(!entropy.empty());
+	CHECK(entropy == read_file(dir + "/sample-rans.refimg"));
+	check_sample(entropy, Filter::Rans);
+
+	// A layer with several blocks in a tile pins the streams of the rANS filter.
+	std::vector<uint8_t> blocks = fixture::write_blocks();
+	CHECK(!blocks.empty());
+	CHECK(blocks == read_file(dir + "/blocks-rans.refimg"));
+	Reader               br(blocks.data(), blocks.size());
+	std::vector<uint8_t> block_data;
+	CHECK(br.read_layer(0, block_data) == Status::Ok);
+	CHECK(block_data == fixture::blocks_data(fixture::blocks_image()));
+	CHECK(br.tile_filter(0, 1, 1) == Filter::Rans);
+	CHECK(blocks.size() < block_data.size());
 
 	// The input can be a pair of callbacks with no known size.
 	size_t pos = 0;
@@ -797,8 +812,9 @@ void test_reader_errors() {
 	};
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 12); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 1); })) == Status::Format);
-	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 2); })) == Status::Format);
+	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 4); })) == Status::Format);
 	CHECK(tile_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 1); })) == Status::Format);
+	CHECK(tile_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 2); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 1 << 20); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, uint64_t(1) << 60); })) == Status::Format);
 	// The entry names the directory block and not a tile block.
@@ -1128,11 +1144,242 @@ void test_predict() {
 }
 
 // No prefix of a file and no single damaged byte makes the reader read out of bounds. The sanitizer build proves it.
+// A plain transcription of the rANS filter of SPEC.md. It reads data that a writer made, so it checks no bound.
+bool naive_rans(const Layer &l, uint32_t w, uint32_t h, const std::vector<uint8_t> &in, std::vector<uint8_t> &out) {
+	Grid g(l, w, h);
+	out.assign(size_t(g.size()), 0);
+	auto     u16 = [&](size_t at) { return uint32_t(in[at]) | uint32_t(in[at + 1]) << 8; };
+	auto     u32 = [&](size_t at) { return u16(at) | u16(at + 2) << 16; };
+	uint32_t nbx = (w + 63) / 64, nby = (h + 63) / 64;
+	size_t   coded = 0;
+	for (size_t ci = 0; ci < l.channels.size(); ++ci) {
+		const Channel &ch = l.channels[ci];
+		if (ch.type == SampleType::Pad) continue;
+		size_t section = u32(4 * coded++), table[16], next = section + 4 * (size_t(nbx) * nby + 1);
+		for (size_t &t : table) {
+			t = next;
+			next += 2 + 2 * u16(next);
+		}
+		uint64_t mask = bit_mask(ch.bits);
+		for (uint32_t b = 0; b < nbx * nby; ++b) {
+			uint32_t bx = b % nbx * 64, by = b / nbx * 64, bw = std::min(64u, w - bx), bh = std::min(64u, h - by);
+			size_t   p = section + u32(section + 4 * b), stop = section + u32(section + 4 * b + 4);
+			uint64_t taken = 0;
+			uint32_t x = u32(p);
+			p += 4;
+			auto pull = [&] {
+				if (x < (1u << 15)) {
+					x = x << 16 | u16(p);
+					p += 2;
+				}
+			};
+			auto bits = [&](unsigned n) {
+				uint32_t slot = x & 2047, f = 2048u >> n;
+				x = f * (x >> 11) + slot % f;
+				pull();
+				return slot / f;
+			};
+			unsigned              predictor = bits(2);
+			std::vector<uint64_t> key(size_t(bw) * bh), token(size_t(bw) * bh);
+			for (uint32_t y = 0; y < bh; ++y) {
+				for (uint32_t col = 0; col < bw; ++col) {
+					size_t   i = size_t(y) * bw + col;
+					uint64_t c = col ? token[i - 1] : 0;
+					if (y) {
+						uint64_t u = token[i - bw], ul = col ? token[i - bw - 1] : u, ur = col + 1 < bw ? token[i - bw + 1] : u;
+						c = std::max(u, (ul + ur + 1) / 2);
+					}
+					uint64_t context = c < 8 ? c / 2 : std::min<uint64_t>(15, 4 + (c - 8) / 4);
+					size_t   t = table[context];
+					uint32_t slot = x & 2047, s = 0, start = 0;
+					while (u16(t + 2 + 2 * s) <= slot) start = u16(t + 2 + 2 * s++);
+					x = (u16(t + 2 + 2 * s) - start) * (x >> 11) + slot - start;
+					pull();
+					uint64_t z = s;
+					if (s >= 16) {
+						unsigned n = 4 + (s - 16) / 2;
+						uint64_t raw = 0;
+						for (unsigned i = 0; i + 1 < n; ++i, ++taken)
+							raw |= uint64_t(u16(stop - 2 * size_t(taken / 16 + 1)) >> (taken % 16) & 1) << i;
+						z = uint64_t(2 + (s & 1)) << (n - 1) | raw;
+					}
+					token[i] = s;
+					uint64_t a = col ? key[i - 1] : 0, above = y ? key[i - bw] : 0, corner = col && y ? key[i - bw - 1] : 0;
+					if (!y)
+						above = corner = a;
+					else if (!col)
+						a = corner = above;
+					uint64_t lo = std::min(a, above), hi = std::max(a, above);
+					uint64_t gradient = corner >= hi ? lo : corner <= lo ? hi : (a + above - corner) & mask;
+					uint64_t guess = predictor == 0 ? 0 : predictor == 1 ? a : predictor == 2 ? above : gradient;
+					key[i] = (guess + ((z >> 1) ^ (0 - (z & 1)))) & mask;
+					g.set(out.data(), ci, bx + col, by + y, detail::order_raw(ch.type, ch.bits, key[i]));
+				}
+			}
+			size_t back = stop - 2 * size_t((taken + 15) / 16);
+			if (x != (1u << 15) || p != back) return false;
+			if (taken % 16 && u16(back) >> (taken % 16)) return false;
+		}
+	}
+	return true;
+}
+
+void test_rans() {
+	// The filter round trips each kind of content, and the naive decoder reads what it writes.
+	Rng rng{11};
+	for (int round = 0; round < 48; ++round) {
+		Layer l = random_layer(rng, false);
+		l.width = uint32_t(rng.below(150)) + 1;
+		l.height = uint32_t(rng.below(150)) + 1;
+		Grid                 g(l, l.width, l.height);
+		std::vector<uint8_t> data(size_t(g.size()));
+		int                  mode = round % 4;
+		for (uint32_t y = 0; y < l.height; ++y) {
+			for (uint32_t x = 0; x < l.width; ++x) {
+				for (size_t c = 0; c < l.channels.size(); ++c) {
+					const Channel &ch = l.channels[c];
+					if (ch.type == SampleType::Pad) continue;
+					uint64_t smooth = uint64_t(x) * (c + 1) + uint64_t(y) * 3 + (mode == 2 ? rng.below(9) : 0);
+					uint64_t v = mode == 0 ? rng.next() : mode == 1 ? 5 : smooth << (ch.bits / 3);
+					g.set(data.data(), c, x, y, v & bit_mask(ch.bits));
+				}
+			}
+		}
+		std::vector<uint8_t> coded, back(data.size()), naive;
+		CHECK(rans_encode(l, g, data.data(), coded));
+		CHECK(rans_decode(l, g, coded.data(), coded.size(), back.data()));
+		CHECK(back == data);
+		CHECK(naive_rans(l, l.width, l.height, coded, naive));
+		CHECK(naive == data);
+		CHECK(coded.size() % 2 == 0);
+		// A cut or damaged section is an error or other samples. It is never a read outside the data.
+		if (!coded.empty()) CHECK(!rans_decode(l, g, coded.data(), coded.size() - 2, back.data()));
+		for (int flip = 0; flip < 24 && !coded.empty(); ++flip) {
+			std::vector<uint8_t> bad = coded;
+			bad[size_t(rng.below(bad.size()))] ^= uint8_t(1u << rng.below(8));
+			std::fill(back.begin(), back.end(), 0);
+			rans_decode(l, g, bad.data(), bad.size(), back.data());
+		}
+	}
+
+	// The tables are checked before a stream uses them.
+	Layer one;
+	one.name = "one";
+	one.width = 70;
+	one.height = 3;
+	one.channels = {{"v", SampleType::UInt, 3, false, 0}};
+	Grid                 g(one, one.width, one.height);
+	std::vector<uint8_t> data(size_t(g.size())), coded, back(size_t(g.size()));
+	for (uint32_t x = 0; x < one.width; ++x) g.set(data.data(), 0, x, 1, x % 7);
+	CHECK(rans_encode(one, g, data.data(), coded));
+	CHECK(rans_decode(one, g, coded.data(), coded.size(), back.data()));
+	// The section starts at a set value. Blocks give stream offsets, so the first table is at a set value.
+	CHECK_EQ(detail::get_u32(coded.data()), 4u);
+	size_t table = 4 + 12;
+	auto   broken = [&](size_t at, uint8_t value) {
+		std::vector<uint8_t> bad = coded;
+		bad[at] = value;
+		return !rans_decode(one, g, bad.data(), bad.size(), back.data());
+	};
+	CHECK(detail::get_u16(coded.data() + table) > 0);
+	CHECK(broken(table, 9));
+	CHECK(broken(table + 2 * detail::get_u16(coded.data() + table), 1));
+	CHECK(broken(0, 6));
+	CHECK(broken(4, uint8_t(coded[4] + 2)));
+	CHECK(broken(coded.size() - 1, uint8_t(coded.back() ^ 0x40)));
+
+	// A writer stores a rANS tile with no envelope, and a reader finds the filter in the tile table.
+	Image img;
+	Layer l;
+	l.name = "ramp";
+	l.width = 200;
+	l.height = 130;
+	l.tile_width = 96;
+	l.tile_height = 80;
+	l.filter = Filter::Rans;
+	l.channels = {{"a", SampleType::UNorm, 8, false, 0}, {"", SampleType::Pad, 3, false, 0}, {"z", SampleType::Float, 32, false, 0}};
+	img.width = 200;
+	img.height = 130;
+	img.layers = {l};
+	Grid                 whole(l, l.width, l.height);
+	std::vector<uint8_t> pixels(size_t(whole.size()));
+	Channel              zc = l.channels[2];
+	for (uint32_t y = 0; y < l.height; ++y)
+		for (uint32_t x = 0; x < l.width; ++x) {
+			whole.set(pixels.data(), 0, x, y, (x + 2 * y) & 0xFF);
+			whole.set(pixels.data(), 2, x, y, from_double(zc, 1.0 / (1.0 + x + y)));
+		}
+	for (int pass = 0; pass < 2; ++pass) {
+		Image use = img;
+		if (pass == 1) use.layers[0].filter = Filter::Auto;
+		MemoryFile    f;
+		WriterOptions opt;
+		if (pass == 1) opt.codec = binpazer::codec::Stored;
+		opt.crc = false;
+		Writer w(f.writer(), use, opt, f.seeker());
+		CHECK(w.write_layer(0, pixels.data(), pixels.size()) == Status::Ok);
+		CHECK(w.finish() == Status::Ok);
+		Reader r(f.bytes.data(), f.bytes.size());
+		CHECK(r.ok());
+		for (uint32_t ty = 0; ty < 2; ++ty)
+			for (uint32_t tx = 0; tx < 3; ++tx) CHECK(r.tile_filter(0, tx, ty) == Filter::Rans);
+		std::vector<uint8_t> got;
+		CHECK(r.read_layer(0, got) == Status::Ok);
+		CHECK(got == pixels);
+		CHECK(f.bytes.size() < pixels.size() / 2);
+		// The filter bits of an entry must agree with the block.
+		std::vector<uint8_t> bad = f.bytes;
+		size_t               entry = size_t(r.directory_offset()) + 40 + 56 + 3 * 24;
+		CHECK_EQ(detail::get_u64(bad.data() + entry) & 7, 2u);
+		bad[entry] ^= 3;
+		Reader wrong(bad.data(), bad.size());
+		CHECK(wrong.ok());
+		CHECK(wrong.read_tile(0, 0, 0, got) == Status::Format);
+	}
+
+	// The rANS filter needs no codec. A writer with a codec and no codec hooks writes the tile all the same.
+	{
+		MemoryFile    f;
+		WriterOptions opt;
+		opt.codec = binpazer::codec::Zstd;
+		Writer w(f.writer(), img, opt, f.seeker());
+		CHECK(w.write_layer(0, pixels.data(), pixels.size()) == Status::Ok);
+		CHECK(w.finish() == Status::Ok);
+		Reader               r(f.bytes.data(), f.bytes.size());
+		std::vector<uint8_t> got;
+		CHECK(r.read_layer(0, got) == Status::Ok);
+		CHECK(got == pixels);
+	}
+
+	// Tiles share a rANS block only when they hold the same samples.
+	Image pair = img;
+	pair.layers.push_back(l);
+	pair.layers.push_back(l);
+	pair.layers[1].name = "same";
+	pair.layers[2].name = "other";
+	pair.layers[2].channels[0].bits = 7;
+	MemoryFile pf;
+	Writer     pw(pf.writer(), pair, {}, pf.seeker());
+	CHECK(pw.write_layer(0, pixels.data(), pixels.size()) == Status::Ok);
+	CHECK(pw.share_tile(1, 0, 0, 0, 0, 0) == Status::Ok);
+	CHECK(pw.share_tile(1, 2, 1, 0, 0, 0) == Status::Invalid);
+	CHECK(pw.share_tile(2, 0, 0, 0, 0, 0) == Status::Invalid);
+	CHECK(pw.finish() == Status::Ok);
+	Reader               pr(pf.bytes.data(), pf.bytes.size());
+	std::vector<uint8_t> first, shared;
+	CHECK(pr.read_tile(0, 0, 0, first) == Status::Ok);
+	CHECK(pr.read_tile(1, 0, 0, shared) == Status::Ok);
+	CHECK(first == shared);
+}
+
 void test_damage() {
-	for (int crc = 0; crc < 2; ++crc) {
+	for (int crc = 0; crc < 3; ++crc) {
 		Image         img = fixture::sample_image();
 		MemoryFile    file;
 		WriterOptions opt;
+		// The third round stores each tile with the rANS filter.
+		if (crc == 2)
+			for (Layer &l : img.layers) l.filter = Filter::Rans;
 		opt.crc = crc == 1;
 		// The second round has the predict filter in a `stored` envelope.
 		opt.codec = crc == 1 ? uint16_t(binpazer::codec::Stored) : uint16_t(0);
@@ -1188,6 +1435,7 @@ int main(int argc, char **argv) {
 	test_writer_errors();
 	test_reader_errors();
 	test_predict();
+	test_rans();
 	test_damage();
 	return finish_tests("refimg core");
 }

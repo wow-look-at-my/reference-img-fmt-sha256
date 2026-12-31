@@ -68,6 +68,11 @@ func TestTileBlockErrors(t *testing.T) {
 		return d
 	}))
 	require.ErrorIs(t, err, ErrFormat, "the entry gives a plain block the predict filter")
+	_, err = readFirstTile(t, patchedFile(t, func(d []byte) []byte {
+		d[tiles] |= byte(entryRans)
+		return d
+	}))
+	require.ErrorIs(t, err, ErrFormat, "the entry gives a plain block the rANS filter")
 	_, err = readFirstTile(t, patchedFile(t, put64(tiles, 80)))
 	require.ErrorIs(t, err, ErrFormat, "the entry names the Block Type Table")
 	_, err = readFirstTile(t, smallFile(t, critical, []byte{1, 2, 3}, critical, 1))

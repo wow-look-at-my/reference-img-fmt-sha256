@@ -293,5 +293,6 @@ func TestPredictedTileInAFile(t *testing.T) {
 
 func TestFilterNames(t *testing.T) {
 	assert.Equal(t, "auto none predict", FilterAuto.String()+" "+FilterNone.String()+" "+FilterPredict.String())
+	assert.Equal(t, "rans", FilterRans.String())
 	assert.Equal(t, "filter 7", Filter(7).String())
 }

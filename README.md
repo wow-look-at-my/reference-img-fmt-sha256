@@ -13,23 +13,25 @@ See **[SPEC.md](./SPEC.md)** for the format. The file is a [binpazer](https://gi
 | sample widths | 1 to 64 bits for the integer and normalized types |
 | packing | interleaved pixels or one plane per channel, bit-exact with no byte floor |
 | sparse data | a layer is a grid of tiles, and a tile that is absent reads as a fill value |
-| compression | per tile: a filter that predicts each sample from its neighbors, then any codec binpazer has |
+| compression | per tile, the smallest of: a predict filter in front of any codec binpazer has, or a rANS coding that a compute shader decodes |
 | attributes | named bytes, text and number arrays on the file and on each layer |
 
 A layer with one `uint` channel of 1 bit is a mask at one bit per pixel.
 
 ## Compression
 
-A codec such as zstd sees bytes. It does not know that a pixel looks like its neighbors, or that the low bits of a float are noise. The high bits are not. The **predict filter** tells it. Before the codec runs, the filter:
+A codec such as zstd sees bytes. It does not know that a pixel looks like its neighbors, or that the low bits of a float are noise. The high bits are not. The format has filters that know. Both are lossless, and both work on every sample type and width.
+
+The **predict filter** runs in front of a codec. Before the codec sees a tile, the filter:
 
 - takes each channel on its own, whatever the packing of the layer is,
 - maps floats and signed samples to integers that keep the order of the values,
 - replaces each sample with its difference from a prediction, with the best of several predictors for each row,
 - splits the differences into byte planes, so the quiet high bytes sit together.
 
-It is lossless. It works on every sample type and width. A writer turns it on when the tiles get a codec. A layer can turn it off.
+The **rANS filter** is a compression of its own and needs no codec. It predicts each sample the same way. Then it codes the result with a static rANS coder, and the tables of the coder follow the neighbors of each sample. The filter cuts a tile into small blocks that decode on their own. A reader can therefore decode them side by side, and a compute shader decodes one block of one channel in each invocation.
 
-The filter does not win on every tile. Flat data and channels that change together can pack better as plain bytes. So the choice is per tile: with a codec, the writer encodes each tile both ways and keeps the smaller block. The result is never larger than the codec alone.
+No coding wins on every tile. Flat data packs best as plain bytes in a codec, and regular data can favor the predict filter. So the choice is per tile: with a codec, the writer makes each candidate and keeps the smallest block. The result is never larger than the codec alone.
 
 A G-buffer of a ray-cast scene, in render target formats, with that per-tile choice:
 
@@ -144,7 +146,23 @@ float value = refimg_to_float(C, raw);
 
 With `REFIMG_ENCODE`, `refimg_encode_word` builds one word of tile data per invocation, so a compute shader writes a tile with no data race. The host first writes the file with the tiles present and zero, then the shader fills them. `REFIMG_FP64` adds the double conversions.
 
-A shader reads tiles that have no Compression Envelope. It reports any other tile with a status code and never guesses.
+A shader samples in place a tile that has no filter and no Compression Envelope. It reports any other tile with a status code and never guesses.
+
+A shader also decodes compressed tiles. With `REFIMG_RANS`, a compute shader reads a tile that has the rANS filter. Each block of each channel is one stream, and one invocation decodes one stream. The samples go to a function of yours, so they land in your own texture or buffer:
+
+```glsl
+#define REFIMG_RANS
+#include "refimg.glsl"
+
+void refimg_store(uint channel, ivec2 pixel, uvec2 raw) {       // yours: called once for each sample
+    imageStore(target, pixel, vec4(refimg_to_float(C, raw)));
+}
+
+RefimgTile T = refimg_rans_tile(L, tile);                        // a tile of 64 x 64 blocks
+uint status  = refimg_rans_stream(L, C, T, gl_GlobalInvocationID.xy);   // one block of channel C
+```
+
+Dispatch one invocation for each block that `refimg_rans_blocks(T)` counts, for each channel.
 
 ## Go
 
