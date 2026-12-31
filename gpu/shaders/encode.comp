@@ -1,0 +1,45 @@
+// Test shader: writes the data of one tile into the file. The harness adds the #version line.
+#ifdef VULKAN
+#extension GL_GOOGLE_include_directive : require
+#endif
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer File {
+	uint words[];
+} file;
+
+// The raw samples of the whole layer: a low word and a high word for each channel of each pixel.
+layout(std430, binding = 1) readonly buffer Source {
+	uint words[];
+} source;
+
+layout(std140, binding = 2) uniform Params {
+	uint directory;
+	uint layer;
+	uint tile_x;
+	uint tile_y;
+} params;
+
+#define IPZ_WORD(i) file.words[i]
+#define IPZ_ENCODE
+#include "imgpazer.glsl"
+
+uint g_width;
+uint g_channels;
+
+uvec2 ipz_source(uint channel, ivec2 p) {
+	uint at = 2u * ((uint(p.y) * g_width + uint(p.x)) * g_channels + channel);
+	return uvec2(source.words[at], source.words[at + 1u]);
+}
+
+void main() {
+	IpzLayer L = ipz_layer(ipz_open(params.directory), params.layer);
+	IpzTile T = ipz_tile(L, uvec2(params.tile_x, params.tile_y));
+	if (T.status != IPZ_OK || !T.present) return;
+	g_width = L.size.x;
+	g_channels = L.channel_count;
+	uint i = gl_GlobalInvocationID.x;
+	if (i * 4u >= T.bytes) return;
+	file.words[T.data + i] = ipz_encode_word(L, T, i);
+}
