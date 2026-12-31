@@ -24,7 +24,7 @@ func TestExample(t *testing.T) {
 	require.Len(t, img.Layers, 1)
 	assert.Equal(t, "mask", img.Layers[0].Name)
 	assert.Equal(t, uint64(216), r.TileOffset(0, 0, 0))
-	assert.Equal(t, uint64(232), r.DirectoryOffset())
+	assert.Equal(t, uint64(240), r.DirectoryOffset())
 	data, err := r.ReadLayer(0)
 	require.NoError(t, err)
 	assert.Equal(t, []byte{0x0D, 0x02}, data)

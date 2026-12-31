@@ -88,7 +88,7 @@ All CPU implementations write byte-identical files. Each one checks its writer a
 
 ```cpp
 #include "refimg.hpp"
-using namespace reference-img-fmt;
+using namespace refimg;
 
 Image img;
 img.width = 1920;

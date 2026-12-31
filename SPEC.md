@@ -2,7 +2,7 @@
 
 reference-img-fmt stores an image as named layers of named channels. Each channel selects its own sample type and its own bit width. A layer covers any rectangle of the canvas, and a layer can leave tiles out.
 
-An reference-img-fmt file is a [binpazer](https://github.com/wow-look-at-my/bin-file-fmt/blob/master/SPEC.md) file. binpazer gives the file header, the block walk, the checksums, the compression and the index. This document defines the image blocks and nothing else.
+A reference-img-fmt file is a [binpazer](https://github.com/wow-look-at-my/bin-file-fmt/blob/master/SPEC.md) file. binpazer gives the file header, the block walk, the checksums, the compression and the index. This document defines the image blocks and nothing else.
 
 _Headings in this document are unnumbered on purpose. Refer to a section by its name._
 
@@ -80,7 +80,7 @@ The Block Type Table MUST list both GUIDs. The `type_id` of each is the choice o
 
 Both blocks stay in small mode. A tile that needs more than the small mode limit is too large: the writer selects a smaller tile size.
 
-An reference-img-fmt file is not an appendable file.
+A reference-img-fmt file is not an appendable file.
 
 ## Image Directory
 
@@ -492,23 +492,23 @@ Row 0 packs to `0b1101` because pixel 0 is bit 0. The writer is `reference-img-f
 
 | Offset | Size | Region | Detail |
 |---|---|---|---|
-| 0 | 72 | binpazer file header | `writer_name` = `reference-img-fmt`, `first_block_offset` = 72 |
-| 72 | 136 | Block Type Table block | three entries: the table itself, `ImageDirectory` = 1, `ImageTile` = 2 |
-| 208 | 8 | tile block header | `type_id` = 2, `flags` = `critical`, `length` = 2 |
-| 216 | 2 | tile data | `0D 02` |
-| 218 | 6 | padding | zero, to offset 224 |
-| 224 | 8 | directory block header | `type_id` = 1, `flags` = `critical`, `length` = 146 |
-| 232 | 40 | directory header | 4 by 2 canvas, one layer at directory offset 40 |
-| 272 | 56 | Layer record | name at 128, one channel at 96, tile table at 120 |
-| 328 | 24 | Channel record | name at 140, `uint`, 1 bit |
-| 352 | 8 | tile table | one entry: `208` |
-| 360 | 9 | name `mask` | `04 00 00 00` + `mask` + `00` |
-| 369 | 3 | padding | zero, to directory offset 140 |
-| 372 | 6 | name `m` | `01 00 00 00` + `m` + `00` |
-| 378 | 6 | padding | zero, to offset 384 |
-| 384 | 48 | Block Index block | one entry for the tile block, one for the directory block |
-| 432 | 16 | footer | `index_block_offset` = 384, then `rezapnib` |
-| 448 | -- | end | `= file_length` |
+| 0 | 80 | binpazer file header | `writer_name` = `reference-img-fmt`, `first_block_offset` = 80 |
+| 80 | 136 | Block Type Table block | three entries: the table itself, `ImageDirectory` = 1, `ImageTile` = 2 |
+| 216 | 8 | tile block header | `type_id` = 2, `flags` = `critical`, `length` = 2 |
+| 224 | 2 | tile data | `0D 02` |
+| 226 | 6 | padding | zero, to offset 232 |
+| 232 | 8 | directory block header | `type_id` = 1, `flags` = `critical`, `length` = 146 |
+| 240 | 40 | directory header | 4 by 2 canvas, one layer at directory offset 40 |
+| 280 | 56 | Layer record | name at 128, one channel at 96, tile table at 120 |
+| 336 | 24 | Channel record | name at 140, `uint`, 1 bit |
+| 360 | 8 | tile table | one entry: `216` |
+| 368 | 9 | name `mask` | `04 00 00 00` + `mask` + `00` |
+| 377 | 3 | padding | zero, to directory offset 140 |
+| 380 | 6 | name `m` | `01 00 00 00` + `m` + `00` |
+| 386 | 6 | padding | zero, to offset 392 |
+| 392 | 48 | Block Index block | one entry for the tile block, one for the directory block |
+| 440 | 16 | footer | `index_block_offset` = 392, then `rezapnib` |
+| 456 | -- | end | `= file_length` |
 
 The tile block header is `02 00 01 00 02 00 00 00`, and the directory block header is `01 00 01 00 92 00 00 00`.
 

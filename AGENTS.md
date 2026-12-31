@@ -1,4 +1,4 @@
-# reference-img-fmt (reference-img-fmt) -- developer notes
+# reference-img-fmt -- developer notes
 
 The reference-img-fmt image format (SPEC.md, the contract) with implementations that stay in step. README.md is the user story. This file is for work on the code.
 

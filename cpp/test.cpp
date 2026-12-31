@@ -346,7 +346,7 @@ void test_example(const std::string &dir) {
 	CHECK_EQ(r.image().layers.size(), 1u);
 	CHECK(r.image().layers[0].name == "mask");
 	CHECK_EQ(r.tile_offset(0, 0, 0), 216u);
-	CHECK_EQ(r.directory_offset(), 232u);
+	CHECK_EQ(r.directory_offset(), 240u);
 	std::vector<uint8_t> data;
 	CHECK(r.read_layer(0, data) == Status::Ok);
 	CHECK(data == (std::vector<uint8_t>{0x0D, 0x02}));

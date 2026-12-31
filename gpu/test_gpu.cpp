@@ -268,9 +268,9 @@ void test_decode(Gpu &gpu, const std::string &testdata) {
 
 	// A directory of a later major version is refused.
 	bytes = fixture::write_example();
-	bytes[232] = 2;
+	bytes[240] = 2;
 	file = gpu.buffer(to_words(bytes));
-	got = decode(gpu, file, 232, 0, 0, 0, 0);
+	got = decode(gpu, file, 240, 0, 0, 0, 0);
 	CHECK_EQ(got[0], kErrVersion);
 	CHECK_EQ(got[4], kErrVersion);
 	CHECK_EQ(got[11], kErrVersion);
