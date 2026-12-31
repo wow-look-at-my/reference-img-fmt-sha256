@@ -111,7 +111,7 @@ func NewReader(ra io.ReaderAt, size int64, opt *ReaderOptions) (*Reader, error) 
 	}
 	for _, table := range r.tiles {
 		for _, at := range table {
-			if at != 0 && !r.holdsHeader(at) {
+			if at != 0 && !r.holdsHeader(entryOffset(at)) {
 				return nil, malformed("a tile table entry is outside the input")
 			}
 		}
@@ -190,7 +190,12 @@ func (r *Reader) DirectoryOffset() uint64 { return r.directoryOffset }
 // TileOffset returns the file offset of the block of a tile, or zero for an
 // absent tile. The tile must exist.
 func (r *Reader) TileOffset(layer int, tx, ty uint32) uint64 {
-	return r.tiles[layer][r.image.Layers[layer].tileIndex(tx, ty)]
+	return entryOffset(r.tiles[layer][r.image.Layers[layer].tileIndex(tx, ty)])
+}
+
+// TileFilter returns the filter of a tile that is present.
+func (r *Reader) TileFilter(layer int, tx, ty uint32) Filter {
+	return entryFilter(r.tiles[layer][r.image.Layers[layer].tileIndex(tx, ty)])
 }
 
 // ReadTile returns the data of one tile. An absent tile gives its fill. The
@@ -201,16 +206,22 @@ func (r *Reader) ReadTile(layer int, tx, ty uint32) ([]byte, error) {
 	}
 	l := &r.image.Layers[layer]
 	g := tileGrid(l, tx, ty)
-	stored := StoredSize(l, g)
-	if most := max(g.Size(), stored); most > r.maxAlloc {
-		return nil, fmt.Errorf("%w: the tile has %d bytes", ErrLimit, most)
+	filter := r.TileFilter(layer, tx, ty)
+	stored := StoredSize(l, g, filter)
+	most := max(g.Size(), stored)
+	if filter == FilterPredict {
+		// A decoder can hold whole rows of words, and every reader refuses the same files.
+		most = max(most, uint64(g.Width())*predictRowBytes)
+	}
+	if most > r.maxAlloc {
+		return nil, fmt.Errorf("%w: the tile needs %d bytes", ErrLimit, most)
 	}
 	at := r.TileOffset(layer, tx, ty)
 	if at == 0 {
 		return FillData(l, g), nil
 	}
 	data, err := r.readBlock(at, stored)
-	if err != nil || l.Filter != FilterPredict {
+	if err != nil || filter != FilterPredict {
 		return data, err
 	}
 	out := make([]byte, g.Size())

@@ -15,6 +15,9 @@ const (
 // decodeChunk bounds the row buffers, whatever row length a tile claims. Keep it a multiple of a byte width.
 const decodeChunk = 1 << 14
 
+// predictRowBytes is what a reader counts for each pixel of a row against its allocation limit.
+const predictRowBytes = 24
+
 // PredictSize returns the size of the predict-filtered data of a region, or TooLarge.
 func PredictSize(l *Layer, w, h uint32) uint64 {
 	var total uint64
@@ -34,9 +37,9 @@ func sectionSize(n uint, w, h uint32) uint64 {
 	return addSat(size, mulSat(rows, topRowBytes(n, w)))
 }
 
-// StoredSize returns the length of the logical payload of a tile block of the layer.
-func StoredSize(l *Layer, g *Grid) uint64 {
-	if l.Filter == FilterPredict {
+// StoredSize returns the length of the logical payload of a tile block with this filter.
+func StoredSize(l *Layer, g *Grid, filter Filter) uint64 {
+	if filter == FilterPredict {
 		return PredictSize(l, g.width, g.height)
 	}
 	return g.size

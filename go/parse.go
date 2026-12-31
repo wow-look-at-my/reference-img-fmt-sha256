@@ -164,10 +164,11 @@ func (d *directoryParser) tileTable(off uint32, count uint64) ([]uint64, error) 
 	}
 	out := make([]uint64, count)
 	for i := range out {
-		out[i] = d.u64(uint64(off) + uint64(i)*8)
-		if out[i]%8 != 0 {
-			return nil, malformed("tile table: an entry is not a multiple of 8")
+		entry := d.u64(uint64(off) + uint64(i)*8)
+		if entry&entryFilterBits > entryPredict || (entry != 0 && entryOffset(entry) == 0) {
+			return nil, malformed("tile table: an entry has an unknown filter or no offset")
 		}
+		out[i] = entry
 	}
 	return out, nil
 }
@@ -189,14 +190,6 @@ func (d *directoryParser) layer(r uint64, l *Layer, names *set.Set[string]) ([]u
 	l.TileHeight = d.u32(r + 28)
 	if l.TileWidth == 0 || l.TileHeight == 0 {
 		return nil, malformed("layer: a tile size is 0")
-	}
-	switch d.u32(r + 52) {
-	case 0:
-		l.Filter = FilterNone
-	case 1:
-		l.Filter = FilterPredict
-	default:
-		return nil, malformed("layer: the filter is not known")
 	}
 	if l.Channels, err = d.channels(d.u32(r+36), d.u32(r+32)); err != nil {
 		return nil, err

@@ -31,6 +31,7 @@ type Writer struct {
 	tiles    [][]uint64
 	err      error // the first failure of the output; it stops the writer
 	finished bool
+	compressed bool // the container knows that the file holds a compressed block
 }
 
 // NewWriter checks the image and starts the file. The tiles follow in the order
@@ -50,12 +51,6 @@ func NewWriter(w io.Writer, img Image, opt *WriterOptions) (*Writer, error) {
 	for i := range out.image.Layers {
 		l := &out.image.Layers[i]
 		l.TileWidth, l.TileHeight = l.TileSize()
-		if l.Filter == FilterAuto {
-			l.Filter = FilterNone
-			if out.opt.Codec != 0 {
-				l.Filter = FilterPredict
-			}
-		}
 	}
 	if err := CheckImage(&out.image); err != nil {
 		return nil, err
@@ -86,13 +81,18 @@ func NewWriter(w io.Writer, img Image, opt *WriterOptions) (*Writer, error) {
 	return out, nil
 }
 
-// Image returns the image with each tile size and filter made explicit. Do not change it.
+// Image returns the image with each tile size made explicit. Do not change it.
 func (w *Writer) Image() *Image { return &w.image }
 
 // TileOffset returns the file offset of the block of a tile, or zero for a tile
 // that is not written. The tile must exist.
 func (w *Writer) TileOffset(layer int, tx, ty uint32) uint64 {
-	return w.tiles[layer][w.image.Layers[layer].tileIndex(tx, ty)]
+	return entryOffset(w.tiles[layer][w.image.Layers[layer].tileIndex(tx, ty)])
+}
+
+// TileFilter returns the filter of a tile that is written.
+func (w *Writer) TileFilter(layer int, tx, ty uint32) Filter {
+	return entryFilter(w.tiles[layer][w.image.Layers[layer].tileIndex(tx, ty)])
 }
 
 func (w *Writer) ready() error {
@@ -147,20 +147,64 @@ func (w *Writer) WriteTile(layer int, tx, ty uint32, data []byte) error {
 	if uint64(len(data)) != g.Size() {
 		return invalid("the tile data has %d bytes and needs %d", len(data), g.Size())
 	}
-	if l.Filter == FilterPredict {
-		data = PredictEncode(l, g, data)
-	}
-	var at uint64
-	if w.opt.Codec == 0 {
-		at, err = w.w.Put(TileTypeID, w.blockFlags(), data)
-	} else {
-		at, err = w.w.PutCompressed(TileTypeID, w.blockFlags(), w.opt.Codec, data)
-	}
+	written, err := w.putTile(l, g, data)
 	if err != nil {
 		return w.fail(fmt.Errorf("imgpazer: write a tile: %w", err))
 	}
-	*entry = at
+	*entry = written
 	return nil
+}
+
+// putTile writes tile data with the filter that the policy of the layer
+// selects, and returns the tile table entry.
+func (w *Writer) putTile(l *Layer, g *Grid, data []byte) (uint64, error) {
+	if l.Filter == FilterNone || (l.Filter == FilterAuto && w.opt.Codec == 0) {
+		return w.putPayload(data)
+	}
+	filtered := PredictEncode(l, g, data)
+	if l.Filter == FilterAuto {
+		if w.opt.Codec != binpazer.CodecStored {
+			return w.putSmaller(data, filtered)
+		}
+		if len(filtered) >= len(data) {
+			return w.putPayload(data)
+		}
+	}
+	at, err := w.putPayload(filtered)
+	return at | entryPredict, err
+}
+
+func (w *Writer) putPayload(payload []byte) (uint64, error) {
+	if w.opt.Codec == 0 {
+		return w.w.Put(TileTypeID, w.blockFlags(), payload)
+	}
+	w.compressed = true
+	return w.w.PutCompressed(TileTypeID, w.blockFlags(), w.opt.Codec, payload)
+}
+
+// putSmaller compresses a tile with and without the filter and writes the
+// smaller block. No filter wins a tie.
+func (w *Writer) putSmaller(plain, filtered []byte) (uint64, error) {
+	body, err := binpazer.Compress(w.opt.Codec, plain)
+	if err != nil {
+		return 0, err
+	}
+	other, err := binpazer.Compress(w.opt.Codec, filtered)
+	if err != nil {
+		return 0, err
+	}
+	payload, filter := plain, uint64(0)
+	if len(other) < len(body) {
+		payload, body, filter = filtered, other, entryPredict
+	}
+	var at uint64
+	if w.compressed {
+		at, err = w.w.Put(TileTypeID, w.blockFlags()|binpazer.FlagCompressed, buildEnvelope(w.opt.Codec, len(payload), body))
+	} else {
+		// Only PutCompressed makes the container declare its compression version, so the first block takes that path.
+		at, err = w.putPayload(payload)
+	}
+	return at | filter, err
 }
 
 // ShareTile points a tile at the block of a tile that is already written. Both
@@ -182,8 +226,9 @@ func (w *Writer) ShareTile(layer int, tx, ty uint32, fromLayer int, fromTx, from
 	}
 	to, src := &w.image.Layers[layer], &w.image.Layers[fromLayer]
 	a, b := tileGrid(to, tx, ty), tileGrid(src, fromTx, fromTy)
-	if to.Filter != src.Filter || a.Size() != b.Size() || StoredSize(to, a) != StoredSize(src, b) {
-		return invalid("the two tiles have different filters or data sizes")
+	filter := entryFilter(*from)
+	if a.Size() != b.Size() || StoredSize(to, a, filter) != StoredSize(src, b, filter) {
+		return invalid("the two tiles have different data sizes")
 	}
 	*entry = *from
 	return nil

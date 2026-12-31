@@ -38,11 +38,18 @@ var damageOptions = []WriterOptions{
 	{NoCRC: false, Codec: binpazer.CodecStored},
 }
 
+func damageFilter(opt WriterOptions) Filter {
+	if opt.Codec == 0 {
+		return FilterNone
+	}
+	return FilterPredict
+}
+
 // The header holds the file length, so every proper prefix is an error.
 func TestTruncation(t *testing.T) {
 	for _, opt := range damageOptions {
 		f := &memFile{}
-		writeSampleTo(t, f, &opt, FilterAuto)
+		writeSampleTo(t, f, &opt, damageFilter(opt))
 		_, err := readAll(f.bytes)
 		require.NoError(t, err)
 		for n := range f.bytes {
@@ -58,7 +65,7 @@ func TestBitFlips(t *testing.T) {
 	for _, opt := range damageOptions {
 		noCRC := opt.NoCRC
 		f := &memFile{}
-		writeSampleTo(t, f, &opt, FilterAuto)
+		writeSampleTo(t, f, &opt, damageFilter(opt))
 		rng := testRand{6}
 		survived := 0
 		for round := 0; round < 6000; round++ {
@@ -116,7 +123,7 @@ func FuzzPredictDecode(f *testing.F) {
 
 func FuzzReader(f *testing.F) {
 	for _, name := range []string{
-		"example.imgpazer", "sample.imgpazer", "sample-stored.imgpazer", "sample-predict.imgpazer",
+		"example.imgpazer", "sample.imgpazer", "sample-stored.imgpazer", "sample-predict.imgpazer", "sample-auto.imgpazer",
 		"cpp-deflate.imgpazer", "cpp-zstd.imgpazer", "cpp-lz4.imgpazer",
 	} {
 		data := readFixture(f, name)

@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	maskLayer  = 2
-	hdrLayer   = 4
-	aliasLayer = 7
+	maskLayer   = 2
+	hdrLayer    = 4
+	aliasLayer  = 7
+	paddedLayer = 8
 )
 
 func splitmix64(x uint64) uint64 {
@@ -142,6 +143,8 @@ func sampleImage(filter Filter) Image {
 			},
 			{Name: "empty", Channels: []Channel{{Name: "x", Type: UInt, Bits: 8}}},
 			alias,
+			// Most of each pixel is unused, so the predict filter gives the smaller tile with any codec.
+			{Name: "padded", Width: 6, Height: 4, Channels: []Channel{{Name: "v", Type: UInt, Bits: 12}, {Type: Pad, Bits: 20}}},
 		},
 	}
 	for i := range img.Layers {
@@ -252,6 +255,7 @@ func requireSameImage(t testing.TB, want, got *Image) {
 		requireSameAttrs(t, x.Attributes, y.Attributes)
 		x.Attributes, y.Attributes = nil, nil
 		x.TileWidth, x.TileHeight = x.TileSize()
+		x.Filter = FilterAuto // a file does not hold the policy
 		require.Equal(t, x, y)
 	}
 }

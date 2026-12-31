@@ -130,11 +130,26 @@ func (a Attribute) I64s() []int64 {
 
 func (a Attribute) F64s() []float64 { return fromWords(a.Value, math.Float64frombits) }
 
-// Filter says how the tile data of a layer is rewritten before the codec.
+// A tile table entry is a block offset with the filter of the tile in its low bits.
+const (
+	entryFilterBits uint64 = 7
+	entryPredict    uint64 = 1
+)
+
+func entryOffset(entry uint64) uint64 { return entry &^ entryFilterBits }
+
+func entryFilter(entry uint64) Filter {
+	if entry&entryFilterBits == entryPredict {
+		return FilterPredict
+	}
+	return FilterNone
+}
+
+// Filter says how tile data is rewritten before the codec.
 type Filter uint32
 
 const (
-	// FilterAuto lets NewWriter select: predict when the tiles get a codec, none when they do not.
+	// FilterAuto is a policy for a writer. With a codec, each tile takes the smaller of its encodings.
 	FilterAuto Filter = iota
 	FilterNone
 	FilterPredict
@@ -160,7 +175,8 @@ type Layer struct {
 	// A zero tile size means that the layer is not tiled.
 	TileWidth, TileHeight uint32
 	Planar                bool
-	Filter                Filter
+	// Filter is the policy of a writer. A file holds the filter of each tile, so a reader leaves this at zero.
+	Filter     Filter
 	Channels              []Channel
 	Attributes            []Attribute
 }

@@ -166,12 +166,11 @@ func TestPredictMatchesTheSpec(t *testing.T) {
 	var chosen [4]bool
 	for round := 0; round < 400; round++ {
 		l := randomLayer(&rng, 1)
-		l.Filter = FilterPredict
 		g := NewGrid(&l, l.Width, l.Height)
 		data := predictContent(&rng, &l, g, round%4)
 		coded := PredictEncode(&l, g, data)
 		require.Equal(t, PredictSize(&l, l.Width, l.Height), uint64(len(coded)))
-		require.Equal(t, StoredSize(&l, g), uint64(len(coded)))
+		require.Equal(t, StoredSize(&l, g, FilterPredict), uint64(len(coded)))
 		require.True(t, bytes.Equal(naivePredict(&l, g, data, -1), coded), "round %d", round)
 		requireDecodes(t, &l, g, coded, data)
 		if l.Channels[0].Type != Pad {
