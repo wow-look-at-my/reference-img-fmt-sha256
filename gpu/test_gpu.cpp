@@ -1,4 +1,4 @@
-// Tests of gpu/imgpazer.glsl on a real GL implementation, against the C++
+// Tests of gpu/refimg.glsl on a real GL implementation, against the C++
 // library.
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -10,7 +10,7 @@
 #include <cmath>
 #include <map>
 
-using namespace imgpazer;
+using namespace refimg;
 
 namespace {
 
@@ -74,9 +74,9 @@ public:
 		auto it = programs_.find(name);
 		if (it != programs_.end()) return it->second;
 		std::string       body = read_text(dir_ + "/shaders/" + name);
-		const std::string include = "#include \"imgpazer.glsl\"";
+		const std::string include = "#include \"refimg.glsl\"";
 		size_t            at = body.find(include);
-		std::string       lib = read_text(dir_ + "/imgpazer.glsl");
+		std::string       lib = read_text(dir_ + "/refimg.glsl");
 		if (body.empty() || lib.empty() || at == std::string::npos) {
 			std::fprintf(stderr, "%s: cannot load shader %s\n", dialect_.name, name.c_str());
 			return programs_[name] = 0;
@@ -174,7 +174,7 @@ std::vector<uint32_t> decode(Gpu &gpu, GLuint file, uint64_t directory, uint32_t
 
 // Each raw sample that a shader reads equals the sample that the C++ library reads.
 void test_decode(Gpu &gpu, const std::string &testdata) {
-	std::vector<uint8_t> bytes = read_file(testdata + "/sample.imgpazer");
+	std::vector<uint8_t> bytes = read_file(testdata + "/sample.refimg");
 	CHECK(!bytes.empty());
 	Reader r(bytes.data(), bytes.size());
 	CHECK(r.ok());
@@ -232,7 +232,7 @@ void test_decode(Gpu &gpu, const std::string &testdata) {
 	gpu.free_buffer(file);
 
 	// A tile with a Compression Envelope is reported. An absent tile still gives its fill.
-	bytes = read_file(testdata + "/sample-stored.imgpazer");
+	bytes = read_file(testdata + "/sample-stored.refimg");
 	Reader stored(bytes.data(), bytes.size());
 	CHECK(stored.ok());
 	if (stored.ok()) {
@@ -252,7 +252,7 @@ void test_decode(Gpu &gpu, const std::string &testdata) {
 	}
 
 	// A layer with a tile filter is reported the same way.
-	bytes = read_file(testdata + "/sample-predict.imgpazer");
+	bytes = read_file(testdata + "/sample-predict.refimg");
 	Reader predicted(bytes.data(), bytes.size());
 	CHECK(predicted.ok());
 	if (predicted.ok()) {
@@ -360,7 +360,7 @@ void test_encode(Gpu &gpu) {
 	gpu.free_buffer(file);
 }
 
-// ipz_from_float gives the raw sample that from_double gives.
+// refimg_from_float gives the raw sample that from_double gives.
 void test_convert(Gpu &gpu) {
 	if (!gpu.program("convert.comp")) return;
 	using T = SampleType;
@@ -517,5 +517,5 @@ int main(int argc, char **argv) {
 		test_convert(gpu);
 		if (!dialect.es) test_fp64(gpu);
 	}
-	return finish_tests("imgpazer gpu");
+	return finish_tests("refimg gpu");
 }

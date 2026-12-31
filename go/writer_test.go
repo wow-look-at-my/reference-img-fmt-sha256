@@ -1,6 +1,6 @@
 // Tests of the errors of the writer.
 
-package imgpazer
+package refimg
 
 import (
 	"errors"

@@ -1,6 +1,6 @@
 // The write half of the Image Directory.
 
-package imgpazer
+package refimg
 
 import (
 	"encoding/binary"

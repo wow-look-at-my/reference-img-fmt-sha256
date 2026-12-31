@@ -1,6 +1,6 @@
 // The rules that an image description obeys.
 
-package imgpazer
+package refimg
 
 import (
 	"fmt"

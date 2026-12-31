@@ -1,6 +1,6 @@
 // Tests of the errors of the reader.
 
-package imgpazer
+package refimg
 
 import (
 	"bytes"

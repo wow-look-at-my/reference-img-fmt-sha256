@@ -1,8 +1,8 @@
-# imgpazer -- a layered image format with free sample formats
+# reference-img-fmt -- a layered image format with free sample formats
 
-imgpazer stores an image as named layers of named channels. Each channel selects its own sample type and its own bit width. A layer covers any rectangle of the canvas, and a layer can leave tiles out.
+reference-img-fmt stores an image as named layers of named channels. Each channel selects its own sample type and its own bit width. A layer covers any rectangle of the canvas, and a layer can leave tiles out.
 
-An imgpazer file is a [binpazer](https://github.com/wow-look-at-my/bin-file-fmt/blob/master/SPEC.md) file. binpazer gives the file header, the block walk, the checksums, the compression and the index. This document defines the image blocks and nothing else.
+An reference-img-fmt file is a [binpazer](https://github.com/wow-look-at-my/bin-file-fmt/blob/master/SPEC.md) file. binpazer gives the file header, the block walk, the checksums, the compression and the index. This document defines the image blocks and nothing else.
 
 _Headings in this document are unnumbered on purpose. Refer to a section by its name._
 
@@ -55,16 +55,16 @@ The Image Directory holds absolute file offsets of the tile blocks. A writer tha
 
 A file can hold other block types too. A reader of this format ignores an unknown block by the rules of binpazer.
 
-The recommended file name extension is `.imgpazer`.
+The recommended file name extension is `.refimg`.
 
 ## Block types
 
-GUIDs of this format live in the namespace `696d6770-617a-6572-0000-*`. The leading bytes spell `imgpazer` in a hex dump. Other programs MUST NOT mint GUIDs in this namespace.
+GUIDs of this format live in the namespace `72656669-6d67-0000-0000-*`. The leading bytes spell `refimg` in a hex dump. Other programs MUST NOT mint GUIDs in this namespace.
 
 | GUID | Name in the Block Type Table | Block |
 |---|---|---|
-| `696d6770-617a-6572-0000-000000000001` | `ImageDirectory` | [Image Directory](#image-directory) |
-| `696d6770-617a-6572-0000-000000000002` | `ImageTile` | [Image Tile](#image-tile) |
+| `72656669-6d67-0000-0000-000000000001` | `ImageDirectory` | [Image Directory](#image-directory) |
+| `72656669-6d67-0000-0000-000000000002` | `ImageTile` | [Image Tile](#image-tile) |
 
 The Block Type Table MUST list both GUIDs. The `type_id` of each is the choice of the writer.
 
@@ -80,7 +80,7 @@ The Block Type Table MUST list both GUIDs. The `type_id` of each is the choice o
 
 Both blocks stay in small mode. A tile that needs more than the small mode limit is too large: the writer selects a smaller tile size.
 
-An imgpazer file is not an appendable file.
+An reference-img-fmt file is not an appendable file.
 
 ## Image Directory
 
@@ -488,11 +488,11 @@ Tile data, 2 bytes, one row per byte:
 0D 02
 ```
 
-Row 0 packs to `0b1101` because pixel 0 is bit 0. The writer is `imgpazer` with the writer GUID `696d6770-617a-6572-0000-000000000000`, and no block has a CRC.
+Row 0 packs to `0b1101` because pixel 0 is bit 0. The writer is `reference-img-fmt` with the writer GUID `72656669-6d67-0000-0000-000000000000`, and no block has a CRC.
 
 | Offset | Size | Region | Detail |
 |---|---|---|---|
-| 0 | 72 | binpazer file header | `writer_name` = `imgpazer`, `first_block_offset` = 72 |
+| 0 | 72 | binpazer file header | `writer_name` = `reference-img-fmt`, `first_block_offset` = 72 |
 | 72 | 136 | Block Type Table block | three entries: the table itself, `ImageDirectory` = 1, `ImageTile` = 2 |
 | 208 | 8 | tile block header | `type_id` = 2, `flags` = `critical`, `length` = 2 |
 | 216 | 2 | tile data | `0D 02` |
@@ -512,4 +512,4 @@ Row 0 packs to `0b1101` because pixel 0 is bit 0. The writer is `imgpazer` with 
 
 The tile block header is `02 00 01 00 02 00 00 00`, and the directory block header is `01 00 01 00 92 00 00 00`.
 
-The file is `testdata/example.imgpazer` in this repository.
+The file is `testdata/example.refimg` in this repository.

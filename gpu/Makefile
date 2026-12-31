@@ -1,4 +1,4 @@
-# imgpazer GLSL library: tests on a software GL implementation, and a Vulkan GLSL compile check.
+# refimg GLSL library: tests on a software GL implementation, and a Vulkan GLSL compile check.
 # Needs the EGL and GLES development packages, Mesa llvmpipe, and glslangValidator.
 CXX      ?= c++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2
@@ -20,7 +20,7 @@ vulkan-check:
 $(CORE):
 	$(MAKE) -C ../cpp $(CORE)
 
-test_gpu: test_gpu.cpp imgpazer.glsl ../cpp/imgpazer.hpp ../cpp/fixture.hpp ../cpp/check.hpp $(CORE)
+test_gpu: test_gpu.cpp refimg.glsl ../cpp/refimg.hpp ../cpp/fixture.hpp ../cpp/check.hpp $(CORE)
 	$(CXX) $(CXXFLAGS) $(INCLUDE) test_gpu.cpp $(CORE) -o $@ -lEGL -lGLESv2
 
 clean:

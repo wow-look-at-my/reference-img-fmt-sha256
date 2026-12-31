@@ -1,6 +1,6 @@
 // Tests of the bit operations.
 
-package imgpazer
+package refimg
 
 import (
 	"testing"

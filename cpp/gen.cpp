@@ -26,15 +26,15 @@ int main(int argc, char **argv) {
 		return 2;
 	}
 	std::string dir = argv[1];
-	bool        ok = save(dir + "/example.imgpazer", fixture::write_example());
-	ok = save(dir + "/sample.imgpazer", fixture::write_sample(0, imgpazer::Filter::None)) && ok;
-	ok = save(dir + "/sample-stored.imgpazer", fixture::write_sample(binpazer::codec::Stored, imgpazer::Filter::None)) && ok;
-	ok = save(dir + "/sample-predict.imgpazer", fixture::write_sample(binpazer::codec::Stored, imgpazer::Filter::Predict)) && ok;
-	ok = save(dir + "/sample-auto.imgpazer", fixture::write_sample(binpazer::codec::Stored, imgpazer::Filter::Auto)) && ok;
+	bool        ok = save(dir + "/example.refimg", fixture::write_example());
+	ok = save(dir + "/sample.refimg", fixture::write_sample(0, refimg::Filter::None)) && ok;
+	ok = save(dir + "/sample-stored.refimg", fixture::write_sample(binpazer::codec::Stored, refimg::Filter::None)) && ok;
+	ok = save(dir + "/sample-predict.refimg", fixture::write_sample(binpazer::codec::Stored, refimg::Filter::Predict)) && ok;
+	ok = save(dir + "/sample-auto.refimg", fixture::write_sample(binpazer::codec::Stored, refimg::Filter::Auto)) && ok;
 	// The bytes of these depend on the codec library. Other implementations decode them and never compare them.
-	imgpazer::Codecs codecs = imgpazer::binpazer_codecs();
-	ok = save(dir + "/cpp-deflate.imgpazer", fixture::write_sample(binpazer::codec::Deflate, imgpazer::Filter::Auto, codecs)) && ok;
-	ok = save(dir + "/cpp-zstd.imgpazer", fixture::write_sample(binpazer::codec::Zstd, imgpazer::Filter::Auto, codecs)) && ok;
-	ok = save(dir + "/cpp-lz4.imgpazer", fixture::write_sample(binpazer::codec::Lz4, imgpazer::Filter::Auto, codecs)) && ok;
+	refimg::Codecs codecs = refimg::binpazer_codecs();
+	ok = save(dir + "/cpp-deflate.refimg", fixture::write_sample(binpazer::codec::Deflate, refimg::Filter::Auto, codecs)) && ok;
+	ok = save(dir + "/cpp-zstd.refimg", fixture::write_sample(binpazer::codec::Zstd, refimg::Filter::Auto, codecs)) && ok;
+	ok = save(dir + "/cpp-lz4.refimg", fixture::write_sample(binpazer::codec::Lz4, refimg::Filter::Auto, codecs)) && ok;
 	return ok ? 0 : 1;
 }

@@ -1,6 +1,6 @@
 // A small test harness: each failed check prints its place and counts.
-#ifndef IMGPAZER_CHECK_HPP
-#define IMGPAZER_CHECK_HPP
+#ifndef REFIMG_CHECK_HPP
+#define REFIMG_CHECK_HPP
 
 #include <cstdio>
 #include <fstream>
@@ -46,4 +46,4 @@ inline int finish_tests(const char *name) {
 	return 0;
 }
 
-#endif // IMGPAZER_CHECK_HPP
+#endif // REFIMG_CHECK_HPP

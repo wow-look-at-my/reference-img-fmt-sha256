@@ -1,6 +1,6 @@
 // Tests of the sample conversions.
 
-package imgpazer
+package refimg
 
 import (
 	"math"

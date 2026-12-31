@@ -1,6 +1,6 @@
 // The packing of tile data.
 
-package imgpazer
+package refimg
 
 import (
 	"encoding/binary"

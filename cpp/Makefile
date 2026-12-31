@@ -1,4 +1,4 @@
-# imgpazer C++ library: tests and fixtures. The library links the binpazer C core.
+# refimg C++ library: tests and fixtures. The library links the binpazer C core.
 CXX      ?= c++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2
 SANFLAGS := -std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -8,7 +8,7 @@ CORE     := $(BINPAZER)/c/binpazer.c
 CODEC    := $(BINPAZER)/c/binpazer_codec.c
 INCLUDE  := -I$(BINPAZER)/c -I$(BINPAZER)/cpp
 TESTDATA := ../testdata
-HEADERS  := imgpazer.hpp fixture.hpp check.hpp content.hpp gbuffer.hpp
+HEADERS  := refimg.hpp fixture.hpp check.hpp content.hpp gbuffer.hpp
 # Only the codec test links these. test_core proves that the library needs the core alone.
 CODEC_LIBS ?= -lz -lzstd -llz4
 

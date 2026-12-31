@@ -20,21 +20,21 @@ layout(std140, binding = 2) uniform Params {
 	uint unused;
 } params;
 
-#define IPZ_WORD(i) values.words[i]
-#include "imgpazer.glsl"
+#define REFIMG_WORD(i) values.words[i]
+#include "refimg.glsl"
 
 void main() {
 	uint i = gl_GlobalInvocationID.x;
 	if (i >= params.count) return;
-	IpzChannel C;
-	C.status = IPZ_OK;
+	RefimgChannel C;
+	C.status = REFIMG_OK;
 	C.index = 0u;
 	C.type = params.type;
 	C.bits = params.bits;
 	C.flags = 0u;
 	C.fill = uvec2(0u);
 	C.shift = 0u;
-	uvec2 raw = ipz_from_float(C, uintBitsToFloat(values.words[i]));
+	uvec2 raw = refimg_from_float(C, uintBitsToFloat(values.words[i]));
 	result.words[2u * i] = raw.x;
 	result.words[2u * i + 1u] = raw.y;
 }

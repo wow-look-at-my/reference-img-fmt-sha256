@@ -1,4 +1,4 @@
-// Tests of the imgpazer C++ library. It links the binpazer core alone: no codec library.
+// Tests of the refimg C++ library. It links the binpazer core alone: no codec library.
 // Usage: test_core <testdata directory>
 #include "check.hpp"
 #include "fixture.hpp"
@@ -7,7 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 
-using namespace imgpazer;
+using namespace refimg;
 
 namespace {
 
@@ -336,8 +336,8 @@ void test_values() {
 
 void test_example(const std::string &dir) {
 	std::vector<uint8_t> file = fixture::write_example();
-	CHECK(file == read_file(dir + "/example.imgpazer"));
-	CHECK_EQ(file.size(), 448u);
+	CHECK(file == read_file(dir + "/example.refimg"));
+	CHECK_EQ(file.size(), 456u);
 
 	Reader r(file.data(), file.size());
 	CHECK(r.ok());
@@ -345,7 +345,7 @@ void test_example(const std::string &dir) {
 	CHECK_EQ(r.image().height, 2u);
 	CHECK_EQ(r.image().layers.size(), 1u);
 	CHECK(r.image().layers[0].name == "mask");
-	CHECK_EQ(r.tile_offset(0, 0, 0), 208u);
+	CHECK_EQ(r.tile_offset(0, 0, 0), 216u);
 	CHECK_EQ(r.directory_offset(), 232u);
 	std::vector<uint8_t> data;
 	CHECK(r.read_layer(0, data) == Status::Ok);
@@ -382,7 +382,7 @@ void check_sample(const std::vector<uint8_t> &file, Filter filter, const ReaderO
 			for (uint32_t tx = 0; tx < tiles_x(want.layers[li]); ++tx)
 				if (filter != Filter::Auto && r.tile_offset(li, tx, ty) != 0) CHECK(r.tile_filter(li, tx, ty) == filter);
 	CHECK(r.tile_offset(fixture::kMaskLayer, 0, 0) != 0);
-	CHECK(r.image().attributes[0].as_string() == "imgpazer sample");
+	CHECK(r.image().attributes[0].as_string() == "refimg sample");
 	CHECK(r.image().attributes[1].as_f64() == std::vector<double>{2.2});
 	CHECK(r.image().attributes[2].as_u64() == std::vector<uint64_t>{7});
 	CHECK(r.image().attributes[3].as_i64() == (std::vector<int64_t>{-3, 4}));
@@ -397,12 +397,12 @@ void test_sample(const std::string &dir) {
 	std::vector<uint8_t> stored = fixture::write_sample(binpazer::codec::Stored, Filter::None);
 	std::vector<uint8_t> predicted = fixture::write_sample(binpazer::codec::Stored, Filter::Predict);
 	CHECK(!plain.empty());
-	CHECK(plain == read_file(dir + "/sample.imgpazer"));
-	CHECK(stored == read_file(dir + "/sample-stored.imgpazer"));
-	CHECK(predicted == read_file(dir + "/sample-predict.imgpazer"));
+	CHECK(plain == read_file(dir + "/sample.refimg"));
+	CHECK(stored == read_file(dir + "/sample-stored.refimg"));
+	CHECK(predicted == read_file(dir + "/sample-predict.refimg"));
 	CHECK(predicted != stored);
 	std::vector<uint8_t> automatic = fixture::write_sample(binpazer::codec::Stored, Filter::Auto);
-	CHECK(automatic == read_file(dir + "/sample-auto.imgpazer"));
+	CHECK(automatic == read_file(dir + "/sample-auto.refimg"));
 	CHECK(automatic != stored && automatic != predicted);
 	check_sample(automatic, Filter::Auto);
 	check_sample(plain, Filter::None);
@@ -1189,5 +1189,5 @@ int main(int argc, char **argv) {
 	test_reader_errors();
 	test_predict();
 	test_damage();
-	return finish_tests("imgpazer core");
+	return finish_tests("refimg core");
 }

@@ -1,6 +1,6 @@
 // Tests of damaged directories.
 
-package imgpazer
+package refimg
 
 import (
 	"encoding/binary"
