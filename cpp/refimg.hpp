@@ -13,6 +13,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -26,9 +27,8 @@
 
 namespace refimg {
 
-inline constexpr uint16_t kVersionMajor     = 1;
-inline constexpr uint16_t kVersionMinor     = 0;
-inline constexpr uint16_t kVersionMinorRans = 1;
+inline constexpr uint16_t kVersionMajor = 1;
+inline constexpr uint16_t kVersionMinor = 0;
 
 inline constexpr binpazer::Guid kWriterGuid    = {{0x72, 0x65, 0x66, 0x69, 0x6d, 0x67, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0}};
 inline constexpr binpazer::Guid kDirectoryGuid = {{0x72, 0x65, 0x66, 0x69, 0x6d, 0x67, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 1}};
@@ -130,7 +130,7 @@ enum class Filter : uint32_t {
 	None    = 0,
 	Predict = 1,
 	Rans    = 2,
-	// For a writer: with a codec, each tile takes the smaller of its two encodings. A file never holds this value.
+	// For a writer: with a codec, each tile takes the smallest of its encodings. A file never holds this value.
 	Auto = 0xFFFFFFFF,
 };
 
@@ -1445,6 +1445,30 @@ inline void wavefront_grad_u32(uint32_t buf[8][272], const uint32_t *prev_pad, u
 }
 #endif
 
+// Writes the coded samples of one row for one predictor, and returns the cost of the row.
+// `prev` is the row above, or null in the first row, where every predictor but `none` is `left`.
+template <class W>
+inline uint64_t predict_row(unsigned predictor, const W *cur, const W *prev, uint32_t w, unsigned n, W *coded) {
+	W        mask = W(bit_mask(n));
+	W        first = prev ? prev[0] : W(0);
+	uint64_t cost = 0;
+	if (predictor == 0) {
+		for (uint32_t x = 0; x < w; ++x) coded[x] = zigzag<W>(cur[x], n, mask);
+	} else if (predictor == 1 || !prev) {
+		coded[0] = zigzag<W>(W((cur[0] - first) & mask), n, mask);
+		for (uint32_t x = 1; x < w; ++x) coded[x] = zigzag<W>(W((cur[x] - cur[x - 1]) & mask), n, mask);
+	} else if (predictor == 2) {
+		for (uint32_t x = 0; x < w; ++x) coded[x] = zigzag<W>(W((cur[x] - prev[x]) & mask), n, mask);
+	} else {
+		coded[0] = zigzag<W>(W((cur[0] - first) & mask), n, mask);
+		for (uint32_t x = 1; x < w; ++x)
+			coded[x] = zigzag<W>(W((cur[x] - gradient<W>(cur[x - 1], prev[x], prev[x - 1], mask)) & mask), n, mask);
+	}
+	for (uint32_t x = 0; x < w; ++x) cost += bit_length(coded[x]);
+	return cost;
+}
+
+
 // Turns the coded samples of one row back into keys, in place.
 template <class W> inline void unpredict_row(unsigned predictor, W *cur, const W *prev, uint32_t w, W mask) {
 	W        first = prev ? prev[0] : W(0);
@@ -2043,972 +2067,484 @@ inline uint64_t rans_work_bytes(const Layer &layer, uint32_t width, uint32_t hei
 	return detail::mul_sat(planes, per_plane);
 }
 
-namespace detail {
-inline constexpr unsigned kRansBlock     = 16;
-inline constexpr unsigned kRansCtxs      = 8;
-inline constexpr unsigned kRansDirect    = 16;
-inline constexpr unsigned kRansMaxTokens = 72;
-inline constexpr unsigned kRansScaleBits = 11;
-inline constexpr uint32_t kRansScale     = 1u << kRansScaleBits;
-inline constexpr uint32_t kRansLow       = 1u << 15;
-inline constexpr size_t   kRansStates    = 32;
+// ---- rANS filter ----
 
-struct RansPlane {
-	size_t     chan = 0;
-	SampleType type = SampleType::UInt;
-	unsigned   bits = 8;
-	uint32_t   mask = 0xFFu;
-	int        ref = -1;
-	bool       split_lo = false;
-	bool       split_hi = false;
+// The side of a block of the rANS filter. Each block of each channel decodes on its own.
+inline constexpr uint32_t kRansBlock = 64;
+
+namespace detail {
+inline constexpr unsigned kRansContexts = 16, kRansScaleBits = 11, kRansTokens = 136;
+inline constexpr uint32_t kRansScale = 1u << kRansScaleBits, kRansLow = 1u << 15;
+
+inline void     put_u32(std::vector<uint8_t> &b, size_t at, uint32_t v);
+inline uint16_t get_u16(const uint8_t *p);
+inline uint32_t get_u32(const uint8_t *p);
+
+// The token of a coded sample.
+inline unsigned rans_token(uint64_t z, unsigned &raw_bits) {
+	if (z < 16) {
+		raw_bits = 0;
+		return unsigned(z);
+	}
+	unsigned n = bit_length(z) - 1;
+	raw_bits = n - 1;
+	return 16 + 2 * (n - 4) + unsigned((z >> (n - 1)) & 1);
+}
+
+// The count of tokens that a channel of `bits` bits can use.
+inline unsigned rans_token_limit(unsigned bits) { return bits < 4 ? 1u << bits : 2 * bits + 8; }
+
+// The context of a pixel from `c`.
+inline unsigned rans_context(unsigned c) { return c < 8 ? c >> 1 : std::min(15u, 4 + ((c - 8) >> 2)); }
+
+// The contexts of a row of a block from the tokens of the row above.
+inline void rans_contexts(const uint8_t *above, uint32_t bw, uint8_t *context) {
+	// A copy with each end repeated gives each pixel its neighbors with no test.
+	uint8_t row[kRansBlock + 2];
+	row[0] = above[0];
+	std::memcpy(row + 1, above, bw);
+	row[bw + 1] = above[bw - 1];
+	for (uint32_t x = 0; x < bw; ++x) {
+		unsigned u = row[x + 1], c = std::max(u, (unsigned(row[x]) + row[x + 2] + 1) >> 1);
+		unsigned low = c >> 1, high = std::min(15u, 2 + (c >> 2));
+		context[x] = uint8_t(c < 8 ? low : high);
+	}
+}
+
+// Turns the token counts of one context into frequencies that sum to kRansScale. `end` gets the running sums.
+inline unsigned rans_normalize(const uint64_t *counts, uint16_t *end) {
+	uint64_t total = 0;
+	unsigned count = 0, most = 0;
+	for (unsigned s = 0; s < kRansTokens; ++s) {
+		total += counts[s];
+		if (counts[s]) count = s + 1;
+		if (counts[s] > counts[most]) most = s;
+	}
+	if (!total) return 0;
+	uint32_t freq[kRansTokens];
+	int64_t  spare = kRansScale;
+	for (unsigned s = 0; s < count; ++s) {
+		freq[s] = counts[s] ? std::max<uint32_t>(1, uint32_t(counts[s] * kRansScale / total)) : 0;
+		spare -= freq[s];
+	}
+	if (spare > 0) freq[most] += uint32_t(spare);
+	while (spare < 0) {
+		unsigned top = 0;
+		for (unsigned s = 1; s < count; ++s)
+			if (freq[s] > freq[top]) top = s;
+		uint32_t cut = uint32_t(std::min<int64_t>(-spare, freq[top] - 1));
+		freq[top] -= cut;
+		spare += cut;
+	}
+	uint32_t sum = 0;
+	for (unsigned s = 0; s < count; ++s) end[s] = uint16_t(sum += freq[s]);
+	return count;
+}
+
+// One step of a stream, as `start << 16 | freq`.
+inline uint32_t rans_symbol(const uint16_t *end, unsigned s) {
+	uint32_t start = s ? end[s - 1] : 0;
+	return start << 16 | (end[s] - start);
+}
+inline uint32_t rans_bits(unsigned k, uint32_t v) { return (v << (kRansScaleBits - k)) << 16 | (1u << (kRansScaleBits - k)); }
+
+// The raw bits of one stream. They go to the back of the stream, and a decoder reads them from the end.
+struct RansRawBits {
+	std::vector<uint16_t> words;
+	uint64_t              acc = 0;
+	unsigned              have = 0;
+
+	void put32(uint32_t v, unsigned count) {
+		acc |= uint64_t(v) << have;
+		for (have += count; have >= 16; have -= 16, acc >>= 16) words.push_back(uint16_t(acc));
+	}
+	void put(uint64_t v, unsigned count) {
+		if (count > 32) {
+			put32(uint32_t(v), 32);
+			put32(uint32_t(v >> 32), count - 32);
+		} else {
+			put32(uint32_t(v), count);
+		}
+	}
+	// Writes the words from the last to the first, and clears the state for the next stream.
+	void finish(std::vector<uint8_t> &out) {
+		if (have) words.push_back(uint16_t(acc));
+		for (size_t i = words.size(); i-- > 0;) {
+			out.push_back(uint8_t(words[i]));
+			out.push_back(uint8_t(words[i] >> 8));
+		}
+		words.clear();
+		acc = 0;
+		have = 0;
+	}
 };
 
-inline std::vector<RansPlane> rans_planes(const Layer &layer) {
-	std::vector<RansPlane> out;
-	for (size_t ci = 0; ci < layer.channels.size(); ++ci) {
-		const Channel &ch = layer.channels[ci];
-		if (ch.type == SampleType::Pad) continue;
-		if (ch.bits <= 32) {
-			int ref = -1;
-			for (size_t q = out.size(); q-- > 0;) {
-				if (!out[q].split_lo && !out[q].split_hi && out[q].type == ch.type && out[q].bits == ch.bits) {
-					ref = int(q);
-					break;
+// A division of a state by a frequency as a multiply and a shift.
+struct RansDivide {
+	uint32_t multiply;
+	uint32_t shift;
+};
+inline std::vector<RansDivide> rans_divide_table() {
+	std::vector<RansDivide> t(kRansScale + 1, RansDivide{0, 0});
+	for (uint32_t d = 1; d <= kRansScale; ++d) {
+		unsigned log = bit_length(d - 1);
+		t[d] = {uint32_t(((uint64_t(1) << (31 + log)) + d - 1) / d), 31 + log};
+	}
+	return t;
+}
+
+// Encodes the steps of one stream from the last to the first, so a decoder reads them from the first to the last.
+inline void rans_flush(const std::vector<uint32_t> &steps, std::vector<uint16_t> &words, std::vector<uint8_t> &out) {
+	static const std::vector<RansDivide> divide = rans_divide_table();
+	uint32_t x = kRansLow;
+	words.clear();
+	for (size_t i = steps.size(); i-- > 0;) {
+		uint32_t step = steps[i];
+		uint32_t start = step >> 16, freq = step & 0xFFFF;
+		if (x >= freq << 20) {
+			words.push_back(uint16_t(x));
+			x >>= 16;
+		}
+		const RansDivide &d = divide[freq];
+		uint32_t          q = uint32_t(uint64_t(x) * d.multiply >> d.shift);
+		x = (q << kRansScaleBits) + (x - q * freq) + start;
+	}
+	for (unsigned i = 0; i < 4; ++i) out.push_back(uint8_t(x >> (8 * i)));
+	for (size_t i = words.size(); i-- > 0;) {
+		out.push_back(uint8_t(words[i]));
+		out.push_back(uint8_t(words[i] >> 8));
+	}
+}
+
+// The coded samples of one block for one predictor, and their cost. `first` is the top left sample of the block.
+template <class W>
+inline uint64_t rans_block(unsigned predictor, const W *first, size_t stride, uint32_t bw, uint32_t bh, unsigned n,
+                           W *coded) {
+	uint64_t cost = 0;
+	for (uint32_t y = 0; y < bh; ++y)
+		cost += predict_row<W>(predictor, first + y * stride, y ? first + (y - 1) * stride : nullptr, bw, n,
+		                              coded + size_t(y) * bw);
+	return cost;
+}
+
+// Writes the section of one channel: the stream offsets, the tables, then one stream for each block.
+template <class W>
+inline void rans_channel(const Grid &grid, const uint8_t *data, size_t ci, const Channel &ch, std::vector<uint8_t> &out) {
+	const uint32_t B = kRansBlock;
+	uint32_t       w = grid.width(), h = grid.height();
+	uint32_t       nbx = (w + B - 1) / B, nby = (h + B - 1) / B;
+	unsigned       n = ch.bits;
+	bool           mapped = has_order_map(ch.type);
+	std::vector<W>        stripe(size_t(B) * w), coded(size_t(B) * B);
+	std::vector<uint8_t>  predictors(size_t(nbx) * nby), tokens(size_t(B) * B);
+	std::vector<uint64_t> counts(size_t(kRansContexts) * kRansTokens, 0);
+	std::vector<uint32_t> steps;
+	std::vector<uint16_t> words;
+	RansRawBits           raw;
+	uint16_t              end[kRansContexts][kRansTokens];
+	unsigned              used[kRansContexts];
+	size_t                base = out.size(), offsets = base;
+
+	// The first pass selects the predictor of each block and counts the tokens. The second pass writes the streams.
+	for (int pass = 0; pass < 2; ++pass) {
+		if (pass == 1) {
+			out.resize(base + 4 * (size_t(nbx) * nby + 1));
+			for (unsigned k = 0; k < kRansContexts; ++k) {
+				used[k] = rans_normalize(counts.data() + size_t(k) * kRansTokens, end[k]);
+				out.push_back(uint8_t(used[k]));
+				out.push_back(0);
+				for (unsigned s = 0; s < used[k]; ++s) {
+					out.push_back(uint8_t(end[k][s]));
+					out.push_back(uint8_t(end[k][s] >> 8));
 				}
 			}
-			uint32_t mask = ch.bits == 32 ? 0xFFFFFFFFu : ((uint32_t(1) << ch.bits) - 1u);
-			out.push_back(RansPlane{ci, ch.type, ch.bits, mask, ref, false, false});
-		} else {
-			unsigned hi_bits = ch.bits - 32;
-			uint32_t hi_mask = hi_bits == 32 ? 0xFFFFFFFFu : ((uint32_t(1) << hi_bits) - 1u);
-			out.push_back(RansPlane{ci, ch.type, 32, 0xFFFFFFFFu, -1, true, false});
-			out.push_back(RansPlane{ci, ch.type, hi_bits, hi_mask, -1, false, true});
 		}
-	}
-	return out;
-}
-
-inline bool rans_compatible(const Layer &a, uint32_t aw, uint32_t ah, const Layer &b, uint32_t bw, uint32_t bh) {
-	if (aw != bw || ah != bh) return false;
-	size_t ia = 0, ib = 0;
-	for (;;) {
-		while (ia < a.channels.size() && a.channels[ia].type == SampleType::Pad) ++ia;
-		while (ib < b.channels.size() && b.channels[ib].type == SampleType::Pad) ++ib;
-		if (ia == a.channels.size() || ib == b.channels.size()) return ia == a.channels.size() && ib == b.channels.size();
-		if (a.channels[ia].type != b.channels[ib].type || a.channels[ia].bits != b.channels[ib].bits) return false;
-		++ia;
-		++ib;
-	}
-}
-
-inline int32_t rans_wrap_signed(uint32_t d, unsigned n) {
-	if (n >= 32) return int32_t(d);
-	uint32_t sign = uint32_t(1) << (n - 1);
-	return int32_t((d ^ sign) - sign);
-}
-
-inline uint32_t rans_uabs(int32_t v) {
-	uint32_t u = uint32_t(v);
-	return v < 0 ? 0u - u : u;
-}
-
-inline uint64_t rans_res_cost(int32_t r) {
-	if (r == 0) return 1;
-	return 4u + 2u * uint64_t(bit_length(rans_uabs(r)));
-}
-
-inline uint32_t rans_med(uint32_t a, uint32_t b, uint32_t c) {
-	uint32_t lo = std::min(a, b), hi = std::max(a, b);
-	if (c >= hi) return lo;
-	if (c <= lo) return hi;
-	return a + b - c;
-}
-
-inline uint32_t rans_zigzag(int32_t v) { return (uint32_t(v) << 1) ^ (v < 0 ? ~uint32_t(0) : 0u); }
-inline int32_t  rans_unzigzag(uint32_t u) { return int32_t((u >> 1) ^ (0u - (u & 1u))); }
-
-inline unsigned rans_token_of(uint32_t u, unsigned &bits) {
-	if (u < kRansDirect) {
-		bits = 0;
-		return u;
-	}
-	unsigned n = bit_length(u) - 1u;
-	bits = n - 1u;
-	return kRansDirect + (n - 4u) * 2u + ((u >> (n - 1u)) & 1u);
-}
-
-inline unsigned rans_token_bits(unsigned token) { return token < kRansDirect ? 0u : 3u + ((token - kRansDirect) >> 1); }
-
-inline uint32_t rans_token_value(unsigned token, uint32_t raw) {
-	if (token < kRansDirect) return token;
-	unsigned t = token - kRansDirect;
-	unsigned n = 4u + (t >> 1);
-	return (uint32_t(1) << n) | ((t & 1u) << (n - 1u)) | raw;
-}
-
-inline unsigned rans_max_tokens(unsigned bits) {
-	uint32_t mask = bits >= 32 ? 0xFFFFFFFFu : ((uint32_t(1) << bits) - 1u);
-	unsigned dummy = 0;
-	return rans_token_of(mask, dummy) + 1u;
-}
-
-inline unsigned rans_value_ctx(uint64_t side, uint32_t up) {
-	uint64_t t = side + uint64_t(up);
-	if (t < 3) return unsigned(t);
-	unsigned c = 1u + bit_length(t - 1u);
-	return c < kRansCtxs ? c : (kRansCtxs - 1u);
-}
-
-struct RansProb {
-	uint16_t fast = 1u << 15;
-	uint16_t slow = 1u << 15;
-	uint32_t p15() const { return (uint32_t(fast) + uint32_t(slow)) >> 2; }
-	void     update(uint32_t bit) {
-		if (bit == 0) {
-			fast = uint16_t(fast + ((65536u - uint32_t(fast)) >> 4));
-			slow = uint16_t(slow + ((65536u - uint32_t(slow)) >> 7));
-		} else {
-			fast = uint16_t(fast - (fast >> 4));
-			slow = uint16_t(slow - (slow >> 7));
-		}
-	}
-};
-
-class RansRangeEncoder {
-public:
-	void encode(RansProb &p, uint32_t bit) {
-		uint32_t bound = (range_ >> 15) * p.p15();
-		if (bit == 0) {
-			range_ = bound;
-		} else {
-			low_ += bound;
-			range_ -= bound;
-		}
-		p.update(bit);
-		while (range_ < (1u << 24)) {
-			range_ <<= 8;
-			shift_low();
-		}
-	}
-	std::vector<uint8_t> &finish() {
-		for (int i = 0; i < 5; ++i) shift_low();
-		return out_;
-	}
-
-private:
-	void shift_low() {
-		if (uint32_t(low_) < 0xFF000000u || (low_ >> 32) != 0) {
-			uint8_t carry = uint8_t(low_ >> 32);
-			uint8_t b = cache_;
-			do {
-				out_.push_back(uint8_t(b + carry));
-				b = 0xFF;
-			} while (--cache_size_ != 0);
-			cache_ = uint8_t(low_ >> 24);
-		}
-		++cache_size_;
-		low_ = (low_ & 0x00FFFFFFu) << 8;
-	}
-	uint64_t             low_ = 0;
-	uint32_t             range_ = 0xFFFFFFFFu;
-	uint8_t              cache_ = 0;
-	uint64_t             cache_size_ = 1;
-	std::vector<uint8_t> out_;
-};
-
-class RansRangeDecoder {
-public:
-	RansRangeDecoder(const uint8_t *data, size_t size) : data_(data), size_(size) {
-		for (int i = 0; i < 5; ++i) code_ = (code_ << 8) | next();
-	}
-	uint32_t decode(RansProb &p) {
-		uint32_t bound = (range_ >> 15) * p.p15();
-		uint32_t bit = 0;
-		if (code_ < bound) {
-			range_ = bound;
-		} else {
-			code_ -= bound;
-			range_ -= bound;
-			bit = 1;
-		}
-		p.update(bit);
-		while (range_ < (1u << 24)) {
-			range_ <<= 8;
-			code_ = (code_ << 8) | next();
-		}
-		return bit;
-	}
-	bool overrun() const { return pos_ > size_; }
-
-private:
-	uint32_t next() {
-		uint8_t b = pos_ < size_ ? data_[pos_] : 0;
-		++pos_;
-		return b;
-	}
-	const uint8_t *data_ = nullptr;
-	size_t         size_ = 0;
-	size_t         pos_ = 0;
-	uint32_t       range_ = 0xFFFFFFFFu;
-	uint32_t       code_ = 0;
-};
-
-class RansBitWriter {
-public:
-	void put(uint32_t v, unsigned n) {
-		acc_ |= uint64_t(v) << fill_;
-		fill_ += n;
-		if (fill_ >= 32) {
-			out_.push_back(uint8_t(acc_));
-			out_.push_back(uint8_t(acc_ >> 8));
-			out_.push_back(uint8_t(acc_ >> 16));
-			out_.push_back(uint8_t(acc_ >> 24));
-			acc_ >>= 32;
-			fill_ -= 32;
-		}
-	}
-	std::vector<uint8_t> &finish() {
-		for (; fill_ > 0; acc_ >>= 8) {
-			out_.push_back(uint8_t(acc_));
-			fill_ = fill_ > 8 ? fill_ - 8 : 0;
-		}
-		acc_ = 0;
-		return out_;
-	}
-
-private:
-	uint64_t             acc_ = 0;
-	unsigned             fill_ = 0;
-	std::vector<uint8_t> out_;
-};
-
-struct RansBitReader {
-	const uint8_t *data = nullptr;
-	size_t         size = 0;
-	size_t         pos = 0;
-
-	RansBitReader(const uint8_t *d, size_t n) : data(d), size(n) {}
-	uint32_t get(unsigned n) {
-		const size_t at = pos >> 3;
-		uint64_t     v = 0;
-		if (at + 8 <= size) {
-			v = load_le64(data + at);
-		} else {
-			for (size_t i = at; i < size && i < at + 8; ++i) v |= uint64_t(data[i]) << (8 * (i - at));
-		}
-		v = (v >> (pos & 7)) & ((uint64_t(1) << n) - 1);
-		pos += n;
-		return uint32_t(v);
-	}
-	bool overrun() const { return pos > 8 * size; }
-};
-
-struct RansFreqTable {
-	uint16_t freq[kRansMaxTokens] = {};
-	uint16_t start[kRansMaxTokens] = {};
-	bool     used = false;
-};
-
-inline void rans_normalize(const uint32_t *counts, RansFreqTable &t, unsigned ntok) {
-	uint64_t total = 0;
-	for (unsigned i = 0; i < ntok; ++i) total += counts[i];
-	t = RansFreqTable{};
-	if (total == 0) return;
-	t.used = true;
-	int      sum = 0;
-	unsigned top = 0;
-	for (unsigned i = 0; i < ntok; ++i) {
-		if (counts[i] == 0) continue;
-		t.freq[i] = uint16_t(std::max<uint64_t>(1, (uint64_t(counts[i]) * kRansScale + total / 2) / total));
-		sum += t.freq[i];
-		if (t.freq[i] > t.freq[top]) top = i;
-	}
-	int excess = sum - int(kRansScale);
-	if (excess < int(t.freq[top])) {
-		t.freq[top] = uint16_t(int(t.freq[top]) - excess);
-	} else {
-		for (unsigned i = 0; excess > 0; i = (i + 1) % ntok) {
-			if (t.freq[i] > 1) {
-				--t.freq[i];
-				--excess;
+		for (uint32_t by = 0; by < nby; ++by) {
+			uint32_t bh = std::min(B, h - by * B);
+			for (uint32_t y = 0; y < bh; ++y) {
+				W *row = stripe.data() + size_t(y) * w;
+				grid.load_row(data, ci, by * B + y, row);
+				if (mapped)
+					for (uint32_t x = 0; x < w; ++x) row[x] = W(order_key(ch.type, n, row[x]));
+			}
+			for (uint32_t bx = 0; bx < nbx; ++bx) {
+				uint32_t        bw = std::min(B, w - bx * B);
+				const W        *first = stripe.data() + size_t(bx) * B;
+				uint8_t        &predictor = predictors[size_t(by) * nbx + bx];
+				if (pass == 0) {
+					uint64_t best = rans_block<W>(0, first, w, bw, bh, n, coded.data());
+					// In a block of one row the other predictors all equal `left`.
+					for (unsigned p = 1; p < (bh > 1 ? kPredictors : 2u); ++p) {
+						uint64_t cost = rans_block<W>(p, first, w, bw, bh, n, coded.data());
+						if (cost < best) {
+							best = cost;
+							predictor = uint8_t(p);
+						}
+					}
+				}
+				rans_block<W>(predictor, first, w, bw, bh, n, coded.data());
+				steps.clear();
+				if (pass == 1) steps.push_back(rans_bits(2, predictor));
+				for (uint32_t y = 0; y < bh; ++y) {
+					uint8_t above[kRansBlock];
+					if (y) rans_contexts(tokens.data() + size_t(y - 1) * bw, bw, above);
+					for (uint32_t x = 0; x < bw; ++x) {
+						size_t   at = size_t(y) * bw + x;
+						unsigned raw_bits;
+						unsigned token = rans_token(coded[at], raw_bits);
+						unsigned context = y ? above[x] : rans_context(x ? tokens[at - 1] : 0);
+						tokens[at] = uint8_t(token);
+						if (pass == 0) {
+							++counts[size_t(context) * kRansTokens + token];
+							continue;
+						}
+						steps.push_back(rans_symbol(end[context], token));
+						if (raw_bits) raw.put(uint64_t(coded[at]) & bit_mask(raw_bits), raw_bits);
+					}
+				}
+				if (pass == 0) continue;
+				put_u32(out, offsets, uint32_t(out.size() - base));
+				offsets += 4;
+				rans_flush(steps, words, out);
+				raw.finish(out);
 			}
 		}
 	}
-	uint32_t at = 0;
-	for (unsigned i = 0; i < ntok; ++i) {
-		t.start[i] = uint16_t(at);
-		at += t.freq[i];
-	}
+	put_u32(out, offsets, uint32_t(out.size() - base));
 }
 
-struct RansEncSymbol {
-	uint32_t x_max = 0, rcp = 0, bias = 0;
-	uint16_t cmpl = 0, shift = 0;
-
-	void init(uint32_t start, uint32_t freq) {
-		x_max = ((kRansLow >> kRansScaleBits) << 16) * freq;
-		cmpl = uint16_t(kRansScale - freq);
-		if (freq < 2) {
-			rcp = ~0u;
-			shift = 0;
-			bias = start + kRansScale - 1;
-		} else {
-			uint32_t s = 0;
-			while (freq > (1u << s)) ++s;
-			rcp = uint32_t(((uint64_t(1) << (s + 31)) + freq - 1) / freq);
-			shift = uint16_t(s - 1);
-			bias = start;
-		}
-	}
+// The tables of one channel, ready for a decoder.
+struct RansTable {
+	// One entry for each slot: the token, its frequency from a later bit. This also covers the slot less the start of the token from a later bit.
+	uint32_t slot[kRansScale];
 };
+// The entry of each slot of a table with no token. A stream that takes one is not legal.
+inline constexpr uint32_t kRansUnused = 0x80000000u;
 
-struct RansEncoder {
-	uint32_t xs[kRansStates];
-	uint8_t *at = nullptr;
+struct RansReader {
+	const uint8_t *p, *end;
+	uint32_t       x = 0;
+	bool           ok = true;
+	// The union of the table entries that the stream used.
+	uint32_t       seen = 0;
+	// The raw bits: the place of the next word, then the bits that wait.
+	const uint8_t *tail = nullptr;
+	uint64_t       acc = 0;
+	unsigned       have = 0;
 
-	RansEncoder() { std::fill_n(xs, kRansStates, kRansLow); }
-	void put(const RansEncSymbol &s, size_t state) {
-		uint32_t &x = xs[state];
-		uint32_t  v = x;
-		if (v >= s.x_max) {
-			at -= 2;
-			at[0] = uint8_t(v);
-			at[1] = uint8_t(v >> 8);
-			v >>= 16;
+	uint32_t word() {
+		if (end - p < 2) {
+			ok = false;
+			return 0;
 		}
-		uint32_t q = uint32_t((uint64_t(v) * s.rcp) >> 32) >> s.shift;
-		x = v + s.bias + q * s.cmpl;
+		uint32_t v = uint32_t(p[0]) | uint32_t(p[1]) << 8;
+		p += 2;
+		return v;
 	}
-	void flush() {
-		for (size_t k = kRansStates; k-- > 0;) {
-			at -= 4;
-			uint32_t v = xs[k];
-			at[0] = uint8_t(v);
-			at[1] = uint8_t(v >> 8);
-			at[2] = uint8_t(v >> 16);
-			at[3] = uint8_t(v >> 24);
+	// Away from the end of the stream this has no branch on the state, which a processor cannot guess.
+	void renorm() {
+		if (end - p < 2) {
+			if (x < kRansLow) x = x << 16 | word();
+			return;
 		}
+		uint32_t next = x << 16 | uint32_t(p[0]) | uint32_t(p[1]) << 8;
+		bool     low = x < kRansLow;
+		x = low ? next : x;
+		p += low ? 2 : 0;
 	}
-};
-
-struct RansDecoder {
-	uint32_t       xs[kRansStates] = {};
-	const uint8_t *data = nullptr;
-	size_t         size = 0;
-	size_t         pos = 0;
-
-	void init(const uint8_t *d, size_t n) {
-		data = d;
-		size = n;
-		pos = 0;
-		for (size_t k = 0; k < kRansStates && n > 0; ++k) {
-			xs[k] = next();
-			xs[k] |= next() << 16;
-		}
+	uint32_t bits(unsigned k) {
+		unsigned shift = kRansScaleBits - k;
+		uint32_t slot = x & (kRansScale - 1);
+		x = ((x >> kRansScaleBits) << shift) + (slot & ((1u << shift) - 1));
+		renorm();
+		return slot >> shift;
 	}
-	uint32_t next() {
-		uint32_t w = pos + 2 <= size ? (uint32_t(data[pos]) | (uint32_t(data[pos + 1]) << 8)) : 0u;
-		pos += 2;
-		return w;
+	unsigned symbol(const RansTable &t) {
+		uint32_t slot = x & (kRansScale - 1);
+		uint32_t e = t.slot[slot];
+		seen |= e;
+		x = (e >> 8 & 0xFFF) * (x >> kRansScaleBits) + (e >> 20);
+		renorm();
+		return e & 0xFF;
 	}
-	unsigned take(uint32_t &x, const uint32_t *slots) {
-		const uint32_t s = slots[x & (kRansScale - 1)];
-		x = (((s >> 7) & (kRansScale - 1)) + 1u) * (x >> kRansScaleBits) + (s >> 18);
-		if (x < kRansLow) x = (x << 16) | next();
-		return s & 127u;
-	}
-	bool overrun() const { return pos > size; }
-};
-
-inline void rans_write_table(const RansFreqTable &t, std::vector<uint8_t> &out, unsigned ntok) {
-	unsigned n = 0;
-	for (unsigned i = 0; t.used && i < ntok; ++i)
-		if (t.freq[i]) n = i + 1;
-	out.push_back(uint8_t(n));
-	for (unsigned i = 0; i < n; ++i) {
-		out.push_back(uint8_t(t.freq[i]));
-		out.push_back(uint8_t(t.freq[i] >> 8));
-	}
-}
-
-inline size_t rans_read_table(const uint8_t *p, size_t size, RansFreqTable &t, unsigned ntok) {
-	t = RansFreqTable{};
-	if (size < 1) return 0;
-	size_t n = p[0];
-	if (n > ntok || size < 1 + 2 * n) return 0;
-	uint32_t at = 0;
-	for (size_t i = 0; i < n; ++i) {
-		t.freq[i] = uint16_t(uint16_t(p[1 + 2 * i]) | (uint16_t(p[2 + 2 * i]) << 8));
-		t.start[i] = uint16_t(at);
-		at += t.freq[i];
-		if (at > kRansScale) return 0;
-	}
-	if (n > 0 && at != kRansScale) return 0;
-	t.used = n > 0;
-	if (!t.used) t.freq[0] = uint16_t(kRansScale);
-	return 1 + 2 * n;
-}
-
-inline void rans_fill_slots(const RansFreqTable &t, uint32_t *slots, unsigned ntok) {
-	for (unsigned i = 0; i < ntok; ++i)
-		for (uint32_t s = 0; s < t.freq[i]; ++s)
-			*slots++ = i | (uint32_t(t.freq[i] - 1) << 7) | (s << 18);
-}
-
-#if defined(__AVX2__)
-struct RansWordOrder {
-	alignas(32) uint32_t at[256][8];
-	RansWordOrder() {
-		for (uint32_t m = 0; m < 256; ++m) {
-			uint32_t next = 0;
-			for (uint32_t l = 0; l < 8; ++l) at[m][l] = (m >> l) & 1u ? next++ : 0u;
-		}
-	}
-};
-inline const RansWordOrder &rans_word_order() {
-	static const RansWordOrder k;
-	return k;
-}
-
-struct RansTokenRaw {
-	uint8_t  bits[128];
-	uint32_t mask[128];
-	uint32_t base[128];
-	RansTokenRaw() {
-		std::memset(bits, 0, sizeof bits);
-		std::memset(mask, 0, sizeof mask);
-		std::memset(base, 0, sizeof base);
-		for (uint32_t tok = 0; tok < kRansMaxTokens; ++tok) {
-			if (tok < kRansDirect) {
-				base[tok] = tok;
+	// Takes bits from the raw bits, which run from the end of the stream toward its front.
+	uint32_t take(unsigned count) {
+		while (have < count) {
+			if (tail - p < 2) {
+				ok = false;
 			} else {
-				uint32_t t = tok - kRansDirect;
-				uint32_t b = 3u + (t >> 1);
-				bits[tok] = uint8_t(b);
-				mask[tok] = (1u << b) - 1u;
-				base[tok] = (2u | (t & 1u)) << b;
+				tail -= 2;
+				acc |= uint64_t(uint32_t(tail[0]) | uint32_t(tail[1]) << 8) << have;
+			}
+			have += 16;
+		}
+		uint32_t v = uint32_t(acc & ((uint64_t(1) << count) - 1));
+		acc >>= count;
+		have -= count;
+		return v;
+	}
+	uint64_t raw(unsigned count) {
+		if (count <= 32) return take(count);
+		uint64_t low = take(32);
+		return low | uint64_t(take(count - 32)) << 32;
+	}
+};
+
+// Decodes the streams of G blocks of the same size side by side. The streams do not depend on each other.
+template <class W, unsigned G>
+inline bool rans_blocks(const uint8_t *in, uint64_t length, const RansTable *tables, uint64_t first, uint32_t bw, uint32_t bh,
+                        W *keys, uint8_t *tokens, unsigned *predictors) {
+	const size_t area = size_t(kRansBlock) * kRansBlock;
+	RansReader   r[G];
+	for (unsigned j = 0; j < G; ++j) {
+		uint64_t from = get_u32(in + 4 * (first + j)), to = get_u32(in + 4 * (first + j) + 4);
+		if (from > to || to > length || to - from < 4) return false;
+		r[j] = RansReader{in + from + 4, in + to, get_u32(in + from), true, 0, in + to, 0, 0};
+		predictors[j] = r[j].bits(2);
+	}
+	uint8_t above[G][kRansBlock];
+	for (uint32_t y = 0; y < bh; ++y) {
+		if (y)
+			for (unsigned j = 0; j < G; ++j) rans_contexts(tokens + j * area + size_t(y - 1) * bw, bw, above[j]);
+		for (uint32_t x = 0; x < bw; ++x) {
+			size_t at = size_t(y) * bw + x;
+			for (unsigned j = 0; j < G; ++j) {
+				uint8_t         *row = tokens + j * area;
+				const RansTable &t = tables[y ? above[j][x] : rans_context(x ? row[at - 1] : 0)];
+				unsigned token = r[j].symbol(t);
+				row[at] = uint8_t(token);
+				W &key = keys[j * area + at];
+				if (token < 16) {
+					key = W(token);
+					continue;
+				}
+				unsigned high = 4 + ((token - 16) >> 1);
+				key = W(uint64_t(2 | (token & 1)) << (high - 1) | r[j].raw(high - 1));
 			}
 		}
 	}
-};
-inline const RansTokenRaw &rans_token_raw() {
-	static const RansTokenRaw k;
-	return k;
+	for (unsigned j = 0; j < G; ++j)
+		if (!r[j].ok || r[j].p != r[j].tail || r[j].acc != 0 || r[j].x != kRansLow || (r[j].seen & kRansUnused)) return false;
+	return true;
 }
 
-inline __m256i rans_finish_tokens8(const uint32_t s[8], __m256i info, RansBitReader &raw) {
-	const RansTokenRaw &tr = rans_token_raw();
-	__m256i             z;
-	if (((s[0] | s[1] | s[2] | s[3] | s[4] | s[5] | s[6] | s[7]) & 112u) == 0) {
-		z = _mm256_and_si256(info, _mm256_set1_epi32(127));
-	} else {
-		uint32_t tok[8];
-		size_t   pos[8];
-		size_t   p = raw.pos;
-		for (int l = 0; l < 8; ++l) {
-			tok[l] = s[l] & 127u;
-			pos[l] = p;
-			p += tr.bits[tok[l]];
+// Inverts the section of one channel. False means that the section is not legal.
+template <class W>
+inline bool rans_unchannel(const Grid &grid, const uint8_t *in, uint64_t length, size_t ci, const Channel &ch, uint8_t *out) {
+	const uint32_t B = kRansBlock;
+	uint32_t       w = grid.width(), h = grid.height();
+	uint32_t       nbx = (w + B - 1) / B, nby = (h + B - 1) / B;
+	uint64_t       blocks = uint64_t(nbx) * nby;
+	unsigned       n = ch.bits, limit = rans_token_limit(n);
+	W              mask = W(bit_mask(n));
+	bool           mapped = has_order_map(ch.type);
+	uint64_t       pos = 4 * (blocks + 1);
+	if (length < pos) return false;
+	std::unique_ptr<RansTable[]> tables(new RansTable[kRansContexts]);
+	for (unsigned k = 0; k < kRansContexts; ++k) {
+		RansTable &t = tables[k];
+		if (length - pos < 2) return false;
+		unsigned count = get_u16(in + pos);
+		pos += 2;
+		if (count > limit || length - pos < 2 * uint64_t(count)) return false;
+		uint32_t start = 0;
+		for (unsigned s = 0; s < count; ++s, pos += 2) {
+			uint32_t stop = get_u16(in + pos);
+			if (stop < start || stop > kRansScale) return false;
+			for (uint32_t i = start; i < stop; ++i) t.slot[i] = s | (stop - start) << 8 | (i - start) << 20;
+			start = stop;
 		}
-		raw.pos = p;
-		alignas(32) uint32_t zv[8];
-		for (int l = 0; l < 8; ++l) {
-			uint32_t bits = uint32_t((load_le64(raw.data + (pos[l] >> 3)) >> (pos[l] & 7)) & tr.mask[tok[l]]);
-			zv[l] = tr.base[tok[l]] | bits;
-		}
-		z = _mm256_load_si256(reinterpret_cast<const __m256i *>(zv));
+		if (count && start != kRansScale) return false;
+		if (!count)
+			for (uint32_t i = 0; i < kRansScale; ++i) t.slot[i] = kRansUnused;
 	}
-	__m256i sign = _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_and_si256(z, _mm256_set1_epi32(1)));
-	return _mm256_xor_si256(_mm256_srli_epi32(z, 1), sign);
+	if (get_u32(in) != pos || get_u32(in + 4 * blocks) != length) return false;
+	const unsigned        kGroup = 4;
+	const size_t          area = size_t(B) * B;
+	std::vector<W>        stripe(size_t(B) * w), keys(kGroup * area);
+	std::vector<uint8_t>  tokens(kGroup * area);
+	uint32_t              whole = w / B;
+	for (uint32_t by = 0; by < nby; ++by) {
+		uint32_t bh = std::min(B, h - by * B);
+		for (uint32_t bx = 0; bx < nbx;) {
+			// Blocks of the full width go in groups. The last blocks of the stripe go one at a time.
+			unsigned group = bx + kGroup <= whole ? kGroup : 1;
+			uint32_t bw = std::min(B, w - bx * B);
+			uint64_t first = uint64_t(by) * nbx + bx;
+			unsigned predictors[kGroup];
+			bool     ok = group == kGroup
+			                  ? rans_blocks<W, kGroup>(in, length, tables.get(), first, bw, bh, keys.data(), tokens.data(), predictors)
+			                  : rans_blocks<W, 1>(in, length, tables.get(), first, bw, bh, keys.data(), tokens.data(), predictors);
+			if (!ok) return false;
+			for (unsigned j = 0; j < group; ++j) {
+				for (uint32_t y = 0; y < bh; ++y) {
+					W *row = keys.data() + j * area + size_t(y) * bw;
+					unpredict_row<W>(predictors[j], row, y ? row - bw : nullptr, bw, mask);
+					W *dst = stripe.data() + size_t(y) * w + size_t(bx + j) * B;
+					for (uint32_t x = 0; x < bw; ++x) dst[x] = mapped ? W(order_raw(ch.type, n, row[x])) : row[x];
+				}
+			}
+			bx += group;
+		}
+		for (uint32_t y = 0; y < bh; ++y) grid.store_row(out, ci, by * B + y, stripe.data() + size_t(y) * w);
+	}
+	return true;
 }
 
-inline void rans_decode16_avx2(RansDecoder &rans, RansBitReader &raw, uint32_t *xs, const uint32_t *plane_slots,
-                               const uint8_t ctx[16], int32_t *val) {
-	constexpr uint32_t  kMask = kRansScale - 1;
-	const RansWordOrder &wo = rans_word_order();
-	uint32_t            s0[8], s1[8];
-	for (int l = 0; l < 8; ++l) s0[l] = plane_slots[(size_t(ctx[l]) << kRansScaleBits) | (xs[l] & kMask)];
-	for (int l = 0; l < 8; ++l) s1[l] = plane_slots[(size_t(ctx[l + 8]) << kRansScaleBits) | (xs[l + 8] & kMask)];
-
-	const __m256i mask = _mm256_set1_epi32(int(kMask));
-	const __m256i one = _mm256_set1_epi32(1);
-	const __m256i low_lim = _mm256_set1_epi32(int(kRansLow));
-
-	__m256i info0 = _mm256_setr_epi32(int(s0[0]), int(s0[1]), int(s0[2]), int(s0[3]), int(s0[4]), int(s0[5]), int(s0[6]), int(s0[7]));
-	__m256i info1 = _mm256_setr_epi32(int(s1[0]), int(s1[1]), int(s1[2]), int(s1[3]), int(s1[4]), int(s1[5]), int(s1[6]), int(s1[7]));
-
-	__m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xs));
-	__m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xs + 8));
-
-	__m256i freq0 = _mm256_add_epi32(_mm256_and_si256(_mm256_srli_epi32(info0, 7), mask), one);
-	__m256i freq1 = _mm256_add_epi32(_mm256_and_si256(_mm256_srli_epi32(info1, 7), mask), one);
-	x0 = _mm256_add_epi32(_mm256_mullo_epi32(freq0, _mm256_srli_epi32(x0, kRansScaleBits)), _mm256_srli_epi32(info0, 18));
-	x1 = _mm256_add_epi32(_mm256_mullo_epi32(freq1, _mm256_srli_epi32(x1, kRansScaleBits)), _mm256_srli_epi32(info1, 18));
-
-	__m256i  low0 = _mm256_cmpgt_epi32(low_lim, x0);
-	unsigned m0 = unsigned(_mm256_movemask_ps(_mm256_castsi256_ps(low0)));
-	__m256i  words0 = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(rans.data + rans.pos)));
-	words0 = _mm256_permutevar8x32_epi32(words0, _mm256_load_si256(reinterpret_cast<const __m256i *>(wo.at[m0])));
-	x0 = _mm256_blendv_epi8(x0, _mm256_or_si256(_mm256_slli_epi32(x0, 16), words0), low0);
-	rans.pos += 2u * size_t(__builtin_popcount(m0));
-	_mm256_storeu_si256(reinterpret_cast<__m256i *>(xs), x0);
-
-	__m256i  low1 = _mm256_cmpgt_epi32(low_lim, x1);
-	unsigned m1 = unsigned(_mm256_movemask_ps(_mm256_castsi256_ps(low1)));
-	__m256i  words1 = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(rans.data + rans.pos)));
-	words1 = _mm256_permutevar8x32_epi32(words1, _mm256_load_si256(reinterpret_cast<const __m256i *>(wo.at[m1])));
-	x1 = _mm256_blendv_epi8(x1, _mm256_or_si256(_mm256_slli_epi32(x1, 16), words1), low1);
-	rans.pos += 2u * size_t(__builtin_popcount(m1));
-	_mm256_storeu_si256(reinterpret_cast<__m256i *>(xs + 8), x1);
-
-	_mm256_storeu_si256(reinterpret_cast<__m256i *>(val), rans_finish_tokens8(s0, info0, raw));
-	_mm256_storeu_si256(reinterpret_cast<__m256i *>(val + 8), rans_finish_tokens8(s1, info1, raw));
-}
-#endif
 } // namespace detail
 
-// Encodes tile data with Filter::Rans (filter = 2).
-inline std::vector<uint8_t> rans_encode(const Layer &layer, const Grid &grid, const uint8_t *data) {
-	using namespace detail;
-	const uint32_t         w = grid.width(), h = grid.height();
-	std::vector<RansPlane> planes = rans_planes(layer);
-	const size_t           P = planes.size();
-	if (w == 0 || h == 0 || P == 0) return {};
-
-	const uint32_t bx_count = (w + kRansBlock - 1) / kRansBlock;
-	const uint32_t by_count = (h + kRansBlock - 1) / kRansBlock;
-
-	// Strip buffers keep working memory bounded by 16-17 rows instead of whole tiles.
-	std::vector<uint32_t> prev_key(P * size_t(w), 0);
-	std::vector<uint32_t> cur_key(size_t(w), 0);
-	std::vector<uint32_t> cur_key_hi(size_t(w), 0);
-	std::vector<uint64_t> row64;
-	std::vector<int32_t>  strip_res(P * size_t(kRansBlock) * size_t(w), 0);
-	std::vector<int32_t>  strip_coded(P * size_t(kRansBlock + 1) * size_t(w), 0);
-
-	std::vector<uint8_t>  prev_coded(P * size_t(bx_count), 0);
-	std::vector<uint8_t>  cur_coded(P * size_t(bx_count), 0);
-	std::vector<uint8_t>  cur_cross(P * size_t(bx_count), 0);
-	std::vector<RansProb> probs(P * 5);
-
-	std::vector<size_t>   table_base(P * kRansCtxs);
-	std::vector<unsigned> plane_ntok(P);
-	size_t                total_bins = 0;
-	for (size_t p = 0; p < P; ++p) {
-		plane_ntok[p] = rans_max_tokens(planes[p].bits);
-		for (unsigned c = 0; c < kRansCtxs; ++c) {
-			table_base[p * kRansCtxs + c] = total_bins;
-			total_bins += plane_ntok[p];
-		}
+// Applies the rANS filter to tile data. False means that the result does not fit the 32-bit offsets of the filter.
+inline bool rans_encode(const Layer &layer, const Grid &grid, const uint8_t *data, std::vector<uint8_t> &out) {
+	const uint64_t kLimit = 0xFFFFFFFFull;
+	uint64_t       blocks = (uint64_t(grid.width()) + kRansBlock - 1) / kRansBlock * ((uint64_t(grid.height()) + kRansBlock - 1) / kRansBlock);
+	std::vector<size_t> coded;
+	for (size_t ci = 0; ci < layer.channels.size(); ++ci)
+		if (layer.channels[ci].type != SampleType::Pad) coded.push_back(ci);
+	// A stream holds less than twice the bytes of its samples, plus its state and its tables.
+	uint64_t samples = detail::mul_sat(detail::mul_sat(grid.width(), grid.height()), coded.size());
+	uint64_t worst = detail::add_sat(detail::add_sat(detail::mul_sat(grid.size(), 2), detail::mul_sat(samples, 4)),
+	                                 detail::mul_sat(coded.size(), detail::add_sat(detail::mul_sat(blocks, 8), 8192)));
+	out.clear();
+	if (worst > kLimit) return false;
+	out.resize(4 * coded.size());
+	for (size_t k = 0; k < coded.size(); ++k) {
+		detail::put_u32(out, 4 * k, uint32_t(out.size()));
+		const Channel &ch = layer.channels[coded[k]];
+		if (ch.bits <= 8)
+			detail::rans_channel<uint8_t>(grid, data, coded[k], ch, out);
+		else if (ch.bits <= 16)
+			detail::rans_channel<uint16_t>(grid, data, coded[k], ch, out);
+		else if (ch.bits <= 32)
+			detail::rans_channel<uint32_t>(grid, data, coded[k], ch, out);
+		else
+			detail::rans_channel<uint64_t>(grid, data, coded[k], ch, out);
 	}
-	std::vector<uint32_t> counts(total_bins, 0);
-	std::vector<uint32_t> sym_table;
-	std::vector<uint8_t>  sym_tok;
-	std::vector<uint8_t>  sym_state;
-
-	RansRangeEncoder rc;
-	RansBitWriter    raw;
-
-	auto load_plane_row = [&](size_t &p, uint32_t y, uint32_t dy) {
-		const RansPlane &pl = planes[p];
-		const Channel   &ch = layer.channels[pl.chan];
-		auto             compute_med_row = [&](size_t pidx, const uint32_t *cur) {
-			uint32_t *prev = &prev_key[pidx * size_t(w)];
-			int32_t  *dst = &strip_res[(pidx * size_t(kRansBlock) + dy) * size_t(w)];
-			uint32_t  mask = planes[pidx].mask;
-			unsigned  bits = planes[pidx].bits;
-			if (y == 0) {
-				uint32_t left = 0;
-				for (uint32_t x = 0; x < w; ++x) {
-					uint32_t k = cur[x];
-					dst[x] = rans_wrap_signed((k - left) & mask, bits);
-					left = k;
-				}
-			} else {
-				dst[0] = rans_wrap_signed((cur[0] - prev[0]) & mask, bits);
-				for (uint32_t x = 1; x < w; ++x) {
-					uint32_t pred = rans_med(cur[x - 1], prev[x], prev[x - 1]);
-					dst[x] = rans_wrap_signed((cur[x] - pred) & mask, bits);
-				}
-			}
-			std::memcpy(prev, cur, size_t(w) * sizeof(uint32_t));
-		};
-		if (!pl.split_lo) {
-			grid.load_row(data, pl.chan, y, cur_key.data());
-			if (has_order_map(ch.type)) order_key_row(ch.type, ch.bits, cur_key.data(), w);
-			compute_med_row(p, cur_key.data());
-			++p;
-		} else {
-			if (row64.size() < w) row64.resize(w);
-			grid.load_row(data, pl.chan, y, row64.data());
-			if (has_order_map(ch.type)) order_key_row(ch.type, ch.bits, row64.data(), w);
-			for (uint32_t x = 0; x < w; ++x) {
-				cur_key[x] = uint32_t(row64[x]);
-				cur_key_hi[x] = uint32_t(row64[x] >> 32);
-			}
-			compute_med_row(p, cur_key.data());
-			compute_med_row(p + 1, cur_key_hi.data());
-			p += 2;
-		}
-	};
-
-	for (uint32_t by = 0; by < by_count; ++by) {
-		const uint32_t y0 = by * kRansBlock;
-		const uint32_t bh = std::min<uint32_t>(kRansBlock, h - y0);
-		for (uint32_t dy = 0; dy < bh; ++dy) {
-			for (size_t p = 0; p < P;) load_plane_row(p, y0 + dy, dy);
-		}
-		for (uint32_t bx = 0; bx < bx_count; ++bx) {
-			const uint32_t x0 = bx * kRansBlock;
-			const uint32_t bw = std::min<uint32_t>(kRansBlock, w - x0);
-			// 1. Decide and range-code block flags for every internal plane.
-			for (size_t p = 0; p < P; ++p) {
-				bool is_coded = false;
-				for (uint32_t dy = 0; dy < bh && !is_coded; ++dy) {
-					const int32_t *rr = &strip_res[(p * size_t(kRansBlock) + dy) * size_t(w) + x0];
-					for (uint32_t k = 0; k < bw; ++k) {
-						if (rr[k] != 0) {
-							is_coded = true;
-							break;
-						}
-					}
-				}
-				unsigned c_ctx = (bx > 0 ? cur_coded[p * bx_count + bx - 1] : 0u) +
-				                 (by > 0 ? prev_coded[p * bx_count + bx] : 0u);
-				rc.encode(probs[p * 5 + c_ctx], is_coded ? 1u : 0u);
-				cur_coded[p * bx_count + bx] = is_coded ? 1u : 0u;
-				bool is_cross = false;
-				int  ref = planes[p].ref;
-				if (is_coded && ref >= 0 && cur_coded[size_t(ref) * bx_count + bx]) {
-					uint64_t own = 0, xcost = 2;
-					uint32_t mask = planes[p].mask;
-					unsigned bits = planes[p].bits;
-					for (uint32_t dy = 0; dy < bh; ++dy) {
-						const int32_t *rr = &strip_res[(p * size_t(kRansBlock) + dy) * size_t(w) + x0];
-						const int32_t *rq = &strip_res[(size_t(ref) * size_t(kRansBlock) + dy) * size_t(w) + x0];
-						for (uint32_t k = 0; k < bw; ++k) {
-							own += rans_res_cost(rr[k]);
-							int32_t d = rans_wrap_signed((uint32_t(rr[k]) - uint32_t(rq[k])) & mask, bits);
-							xcost += rans_res_cost(d);
-						}
-					}
-					is_cross = xcost < own;
-					unsigned x_ctx = (bx > 0 && cur_cross[p * bx_count + bx - 1]) ? 1u : 0u;
-					rc.encode(probs[p * 5 + 3 + x_ctx], is_cross ? 1u : 0u);
-				}
-				cur_cross[p * bx_count + bx] = is_cross ? 1u : 0u;
-			}
-			// 2. Emit tokens, raw bits, and update strip_coded row by row.
-			for (uint32_t dy = 0; dy < bh; ++dy) {
-				for (size_t p = 0; p < P; ++p) {
-					int32_t *dst_c = &strip_coded[(p * size_t(kRansBlock + 1) + dy + 1) * size_t(w) + x0];
-					if (!cur_coded[p * bx_count + bx]) {
-						std::memset(dst_c, 0, size_t(bw) * sizeof(int32_t));
-						continue;
-					}
-					const int32_t *above = &strip_coded[(p * size_t(kRansBlock + 1) + dy) * size_t(w) + x0];
-					int32_t        up[kRansBlock + 2];
-					up[0] = bx > 0 ? above[-1] : 0;
-					std::memcpy(up + 1, above, size_t(bw) * sizeof(int32_t));
-					up[bw + 1] = up[bw];
-
-					const int32_t *rr = &strip_res[(p * size_t(kRansBlock) + dy) * size_t(w) + x0];
-					const bool     cross = cur_cross[p * bx_count + bx] != 0;
-					const int32_t *rq = cross ? &strip_res[(size_t(planes[p].ref) * size_t(kRansBlock) + dy) * size_t(w) + x0] : nullptr;
-					const uint32_t mask = planes[p].mask;
-					const unsigned bits = planes[p].bits;
-					const uint8_t  state_hi = uint8_t((p & 1u) << 4);
-					for (uint32_t k = 0; k < bw; ++k) {
-						int32_t val = cross ? rans_wrap_signed((uint32_t(rr[k]) - uint32_t(rq[k])) & mask, bits) : rr[k];
-						dst_c[k] = val;
-						uint64_t side = (uint64_t(rans_uabs(up[k])) + uint64_t(rans_uabs(up[k + 2])) + 1u) >> 1;
-						unsigned ctx = rans_value_ctx(side, rans_uabs(up[k + 1]));
-						uint32_t u = rans_zigzag(val);
-						unsigned nbits = 0;
-						unsigned tok = rans_token_of(u, nbits);
-						uint32_t tidx = uint32_t(p * kRansCtxs + ctx);
-						++counts[table_base[tidx] + tok];
-						sym_table.push_back(tidx);
-						sym_tok.push_back(uint8_t(tok));
-						sym_state.push_back(uint8_t(state_hi | k));
-						if (nbits) raw.put(u & ((uint32_t(1) << nbits) - 1u), nbits);
-					}
-				}
-			}
-		}
-		prev_coded.swap(cur_coded);
-		for (size_t p = 0; p < P; ++p) {
-			std::memcpy(&strip_coded[p * size_t(kRansBlock + 1) * size_t(w)],
-			            &strip_coded[(p * size_t(kRansBlock + 1) + bh) * size_t(w)], size_t(w) * sizeof(int32_t));
-		}
-	}
-
-	std::vector<uint8_t> &head_bytes = rc.finish();
-	std::vector<uint8_t> &raw_bytes = raw.finish();
-
-	// Normalize frequency tables and build rANS encode symbols.
-	std::vector<uint8_t>       out;
-	out.push_back(0); // flags = 0
-	std::vector<RansEncSymbol> enc_syms(total_bins);
-	for (size_t p = 0; p < P; ++p) {
-		unsigned ntok = plane_ntok[p];
-		for (unsigned c = 0; c < kRansCtxs; ++c) {
-			size_t        base = table_base[p * kRansCtxs + c];
-			RansFreqTable ft;
-			rans_normalize(&counts[base], ft, ntok);
-			rans_write_table(ft, out, ntok);
-			for (unsigned t = 0; t < ntok; ++t)
-				if (ft.freq[t]) enc_syms[base + t].init(ft.start[t], ft.freq[t]);
-		}
-	}
-
-	// Run 32-state rANS backwards over all recorded tokens.
-	std::vector<uint8_t> rans_buf;
-	const uint8_t       *rans_start = nullptr;
-	size_t               rans_size = 0;
-	if (!sym_tok.empty()) {
-		rans_buf.resize(sym_tok.size() * 2 + kRansStates * 4);
-		RansEncoder rans;
-		rans.at = rans_buf.data() + rans_buf.size();
-		for (size_t i = sym_tok.size(); i-- > 0;) {
-			rans.put(enc_syms[table_base[sym_table[i]] + sym_tok[i]], sym_state[i]);
-		}
-		rans.flush();
-		rans_start = rans.at;
-		rans_size = size_t((rans_buf.data() + rans_buf.size()) - rans.at);
-	}
-
-	size_t hdr_at = out.size();
-	out.resize(hdr_at + 12 + head_bytes.size() + rans_size + raw_bytes.size());
-	auto put32_at = [&](size_t at, uint32_t v) {
-		out[at + 0] = uint8_t(v);
-		out[at + 1] = uint8_t(v >> 8);
-		out[at + 2] = uint8_t(v >> 16);
-		out[at + 3] = uint8_t(v >> 24);
-	};
-	put32_at(hdr_at + 0, uint32_t(head_bytes.size()));
-	put32_at(hdr_at + 4, uint32_t(rans_size));
-	put32_at(hdr_at + 8, uint32_t(raw_bytes.size()));
-	size_t dst = hdr_at + 12;
-	if (!head_bytes.empty()) {
-		std::memcpy(out.data() + dst, head_bytes.data(), head_bytes.size());
-		dst += head_bytes.size();
-	}
-	if (rans_size) {
-		std::memcpy(out.data() + dst, rans_start, rans_size);
-		dst += rans_size;
-	}
-	if (!raw_bytes.empty()) std::memcpy(out.data() + dst, raw_bytes.data(), raw_bytes.size());
-	return out;
+	return true;
 }
 
-// Decodes Filter::Rans tile data into `out` (caller gives `out` zeroed). False means `in` is invalid.
+// Inverts the rANS filter into `out`, which the caller gives with each byte clear. False means that `in` is not legal.
 inline bool rans_decode(const Layer &layer, const Grid &grid, const uint8_t *in, uint64_t length, uint8_t *out) {
-	using namespace detail;
-	const uint32_t         w = grid.width(), h = grid.height();
-	std::vector<RansPlane> planes = rans_planes(layer);
-	const size_t           P = planes.size();
-	if (w == 0 || h == 0 || P == 0) return length == 0;
-	if (length < 1 + 12 || in[0] != 0) return false;
-
-	size_t                at = 1;
-	std::vector<uint32_t> slots(P * kRansCtxs * kRansScale);
-	for (size_t p = 0; p < P; ++p) {
-		unsigned ntok = rans_max_tokens(planes[p].bits);
-		for (unsigned c = 0; c < kRansCtxs; ++c) {
-			RansFreqTable ft;
-			size_t        used = rans_read_table(in + at, size_t(length - at), ft, ntok);
-			if (used == 0) return false;
-			rans_fill_slots(ft, &slots[(p * kRansCtxs + c) * kRansScale], ntok);
-			at += used;
-		}
+	std::vector<size_t> coded;
+	for (size_t ci = 0; ci < layer.channels.size(); ++ci)
+		if (layer.channels[ci].type != SampleType::Pad) coded.push_back(ci);
+	if (length < 4 * uint64_t(coded.size())) return false;
+	for (size_t k = 0; k < coded.size(); ++k) {
+		uint64_t from = detail::get_u32(in + 4 * k), to = k + 1 < coded.size() ? detail::get_u32(in + 4 * k + 4) : length;
+		if (from < 4 * uint64_t(coded.size()) || from > to || to > length) return false;
+		const Channel &ch = layer.channels[coded[k]];
+		const uint8_t *section = in + from;
+		bool           ok;
+		if (ch.bits <= 8)
+			ok = detail::rans_unchannel<uint8_t>(grid, section, to - from, coded[k], ch, out);
+		else if (ch.bits <= 16)
+			ok = detail::rans_unchannel<uint16_t>(grid, section, to - from, coded[k], ch, out);
+		else if (ch.bits <= 32)
+			ok = detail::rans_unchannel<uint32_t>(grid, section, to - from, coded[k], ch, out);
+		else
+			ok = detail::rans_unchannel<uint64_t>(grid, section, to - from, coded[k], ch, out);
+		if (!ok) return false;
 	}
-	if (length - at < 12) return false;
-	auto get32_at = [&](size_t pos) {
-		return uint32_t(in[pos]) | (uint32_t(in[pos + 1]) << 8) | (uint32_t(in[pos + 2]) << 16) | (uint32_t(in[pos + 3]) << 24);
-	};
-	uint64_t head_size = get32_at(at);
-	uint64_t rans_size = get32_at(at + 4);
-	uint64_t raw_size = get32_at(at + 8);
-	at += 12;
-	if (head_size > length - at) return false;
-	const uint8_t *head_ptr = in + at;
-	at += size_t(head_size);
-	if (rans_size > length - at) return false;
-	const uint8_t *rans_ptr = in + at;
-	at += size_t(rans_size);
-	if (raw_size != length - at) return false;
-	const uint8_t *raw_ptr = in + at;
-
-	if (rans_size != 0 && rans_size < kRansStates * 4) return false;
-
-	RansRangeDecoder rc(head_ptr, size_t(head_size));
-	RansDecoder      rans;
-	rans.init(rans_ptr, size_t(rans_size));
-	RansBitReader raw(raw_ptr, size_t(raw_size));
-
-	const uint32_t        bx_count = (w + kRansBlock - 1) / kRansBlock;
-	const uint32_t        by_count = (h + kRansBlock - 1) / kRansBlock;
-	std::vector<int32_t>  strip_coded(P * size_t(kRansBlock + 1) * size_t(w), 0);
-	std::vector<uint32_t> strip_keys(P * size_t(kRansBlock + 1) * size_t(w), 0);
-	std::vector<int32_t>  block_res(P * size_t(kRansBlock * kRansBlock), 0);
-	std::vector<uint8_t>  prev_coded(P * size_t(bx_count), 0);
-	std::vector<uint8_t>  cur_coded(P * size_t(bx_count), 0);
-	std::vector<uint8_t>  cur_cross(P * size_t(bx_count), 0);
-	std::vector<RansProb> probs(P * 5);
-	std::vector<uint32_t> raw_row(size_t(w), 0);
-	std::vector<uint64_t> row64;
-
-	bool any_coded = false;
-	for (uint32_t by = 0; by < by_count; ++by) {
-		const uint32_t y0 = by * kRansBlock;
-		const uint32_t bh = std::min<uint32_t>(kRansBlock, h - y0);
-		for (uint32_t bx = 0; bx < bx_count; ++bx) {
-			const uint32_t x0 = bx * kRansBlock;
-			const uint32_t bw = std::min<uint32_t>(kRansBlock, w - x0);
-			for (size_t p = 0; p < P; ++p) {
-				unsigned c_ctx = (bx > 0 ? cur_coded[p * bx_count + bx - 1] : 0u) +
-				                 (by > 0 ? prev_coded[p * bx_count + bx] : 0u);
-				uint32_t is_coded = rc.decode(probs[p * 5 + c_ctx]);
-				cur_coded[p * bx_count + bx] = uint8_t(is_coded);
-				uint32_t is_cross = 0;
-				if (is_coded) {
-					any_coded = true;
-					if (rans_size == 0) return false;
-					int ref = planes[p].ref;
-					if (ref >= 0 && cur_coded[size_t(ref) * bx_count + bx]) {
-						unsigned x_ctx = (bx > 0 && cur_cross[p * bx_count + bx - 1]) ? 1u : 0u;
-						is_cross = rc.decode(probs[p * 5 + 3 + x_ctx]);
-					}
-				}
-				cur_cross[p * bx_count + bx] = uint8_t(is_cross);
-			}
-			if (rc.overrun()) return false;
-
-			for (uint32_t dy = 0; dy < bh; ++dy) {
-				for (size_t p = 0; p < P; ++p) {
-					int32_t *dst_c = &strip_coded[(p * size_t(kRansBlock + 1) + dy + 1) * size_t(w) + x0];
-					int32_t *dst_r = &block_res[(p * kRansBlock + dy) * kRansBlock];
-					if (!cur_coded[p * bx_count + bx]) {
-						std::memset(dst_c, 0, size_t(bw) * sizeof(int32_t));
-						std::memset(dst_r, 0, size_t(bw) * sizeof(int32_t));
-						continue;
-					}
-					const int32_t *above = &strip_coded[(p * size_t(kRansBlock + 1) + dy) * size_t(w) + x0];
-					int32_t        up[kRansBlock + 2];
-					up[0] = bx > 0 ? above[-1] : 0;
-					std::memcpy(up + 1, above, size_t(bw) * sizeof(int32_t));
-					up[bw + 1] = up[bw];
-
-					uint8_t ctxs[kRansBlock];
-					for (uint32_t k = 0; k < bw; ++k) {
-						uint64_t side = (uint64_t(rans_uabs(up[k])) + uint64_t(rans_uabs(up[k + 2])) + 1u) >> 1;
-						ctxs[k] = uint8_t(rans_value_ctx(side, rans_uabs(up[k + 1])));
-					}
-					uint32_t       *xs = &rans.xs[(p & 1u) << 4];
-					const uint32_t *pslots = &slots[p * kRansCtxs * kRansScale];
-#if defined(__AVX2__)
-					if (bw == kRansBlock && rans.pos + 32 <= rans.size && raw.pos + 544 <= 8 * raw.size) {
-						rans_decode16_avx2(rans, raw, xs, pslots, ctxs, dst_c);
-					} else
-#endif
-					{
-						for (uint32_t k = 0; k < bw; ++k) {
-							unsigned tok = rans.take(xs[k], pslots + size_t(ctxs[k]) * kRansScale);
-							unsigned nbits = rans_token_bits(tok);
-							uint32_t u = rans_token_value(tok, nbits ? raw.get(nbits) : 0u);
-							dst_c[k] = rans_unzigzag(u);
-						}
-					}
-					if (cur_cross[p * bx_count + bx]) {
-						const int32_t *rq = &block_res[(size_t(planes[p].ref) * kRansBlock + dy) * kRansBlock];
-						uint32_t       mask = planes[p].mask;
-						unsigned       bits = planes[p].bits;
-						for (uint32_t k = 0; k < bw; ++k)
-							dst_r[k] = rans_wrap_signed((uint32_t(dst_c[k]) + uint32_t(rq[k])) & mask, bits);
-					} else {
-						std::memcpy(dst_r, dst_c, size_t(bw) * sizeof(int32_t));
-					}
-				}
-			}
-			if (rans.overrun() || raw.overrun()) return false;
-
-			// Reconstruct ordered keys for this block via MED.
-			for (size_t p = 0; p < P; ++p) {
-				const uint32_t mask = planes[p].mask;
-				for (uint32_t dy = 0; dy < bh; ++dy) {
-					const uint32_t  y = y0 + dy;
-					uint32_t       *cur = &strip_keys[(p * size_t(kRansBlock + 1) + dy + 1) * size_t(w)];
-					const uint32_t *prev = &strip_keys[(p * size_t(kRansBlock + 1) + dy) * size_t(w)];
-					const int32_t  *rr = &block_res[(p * kRansBlock + dy) * kRansBlock];
-					if (y == 0) {
-						uint32_t left = x0 > 0 ? cur[x0 - 1] : 0u;
-						for (uint32_t k = 0; k < bw; ++k) {
-							left = (left + uint32_t(rr[k])) & mask;
-							cur[x0 + k] = left;
-						}
-					} else {
-						uint32_t k = 0;
-						if (x0 == 0) {
-							cur[0] = (prev[0] + uint32_t(rr[0])) & mask;
-							k = 1;
-						}
-						uint32_t left = cur[x0 + k - 1];
-						for (; k < bw; ++k) {
-							uint32_t x = x0 + k;
-							uint32_t pred = rans_med(left, prev[x], prev[x - 1]);
-							left = (pred + uint32_t(rr[k])) & mask;
-							cur[x] = left;
-						}
-					}
-				}
-			}
-		}
-
-		// Store completed strip rows to packed tile output.
-		for (size_t p = 0; p < P;) {
-			const RansPlane &pl = planes[p];
-			const Channel   &ch = layer.channels[pl.chan];
-			const bool       mapped = has_order_map(ch.type);
-			if (!pl.split_lo) {
-				for (uint32_t dy = 0; dy < bh; ++dy) {
-					const uint32_t *krow = &strip_keys[(p * size_t(kRansBlock + 1) + dy + 1) * size_t(w)];
-					if (mapped) {
-						order_raw_row(ch.type, ch.bits, krow, raw_row.data(), w);
-						grid.store_row(out, pl.chan, y0 + dy, raw_row.data());
-					} else {
-						grid.store_row(out, pl.chan, y0 + dy, krow);
-					}
-				}
-				++p;
-			} else {
-				if (row64.size() < w) row64.resize(w);
-				for (uint32_t dy = 0; dy < bh; ++dy) {
-					const uint32_t *klo = &strip_keys[(p * size_t(kRansBlock + 1) + dy + 1) * size_t(w)];
-					const uint32_t *khi = &strip_keys[((p + 1) * size_t(kRansBlock + 1) + dy + 1) * size_t(w)];
-					for (uint32_t x = 0; x < w; ++x) row64[x] = uint64_t(klo[x]) | (uint64_t(khi[x]) << 32);
-					if (mapped) order_raw_row(ch.type, ch.bits, row64.data(), row64.data(), w);
-					grid.store_row(out, pl.chan, y0 + dy, row64.data());
-				}
-				p += 2;
-			}
-		}
-		prev_coded.swap(cur_coded);
-		for (size_t p = 0; p < P; ++p) {
-			std::memcpy(&strip_coded[p * size_t(kRansBlock + 1) * size_t(w)],
-			            &strip_coded[(p * size_t(kRansBlock + 1) + bh) * size_t(w)], size_t(w) * sizeof(int32_t));
-			std::memcpy(&strip_keys[p * size_t(kRansBlock + 1) * size_t(w)],
-			            &strip_keys[(p * size_t(kRansBlock + 1) + bh) * size_t(w)], size_t(w) * sizeof(uint32_t));
-		}
-	}
-
-	if (rc.overrun() || rans.overrun() || raw.overrun()) return false;
-	if ((raw.pos + 7) / 8 != raw_size) return false;
-	if (!any_coded) return rans_size == 0 && raw_size == 0;
-	if (rans.pos != rans_size) return false;
-	for (size_t k = 0; k < kRansStates; ++k)
-		if (rans.xs[k] != kRansLow) return false;
-	return true;
+	return coded.empty() ? length == 0 : detail::get_u32(in) == 4 * uint64_t(coded.size());
 }
 
 // ---- Sample values ----
@@ -3362,18 +2898,13 @@ inline std::optional<std::vector<uint8_t>> build_directory(const Image          
 		chans_at[i] = d.reserve(uint64_t(image.layers[i].channels.size()) * kChannelRecordSize, 8);
 		lattrs_at[i] = d.reserve(uint64_t(image.layers[i].attributes.size()) * kAttributeRecordSize, 8);
 	}
-	bool uses_rans = false;
-	for (size_t i = 0; i < nl; ++i) {
-		tiles_at[i] = tiles[i].empty() ? 0 : d.reserve(uint64_t(tiles[i].size()) * 8, 8);
-		for (uint64_t entry : tiles[i])
-			if (entry != 0 && (entry & 7) == uint64_t(Filter::Rans)) uses_rans = true;
-	}
+	for (size_t i = 0; i < nl; ++i) tiles_at[i] = tiles[i].empty() ? 0 : d.reserve(uint64_t(tiles[i].size()) * 8, 8);
 	if (d.bad()) return std::nullopt;
 	d.grow();
 
 	std::vector<uint8_t> &b = d.bytes;
 	put_u16(b, 0, kVersionMajor);
-	put_u16(b, 2, uses_rans ? kVersionMinorRans : kVersionMinor);
+	put_u16(b, 2, kVersionMinor);
 	put_u32(b, 8, image.width);
 	put_u32(b, 12, image.height);
 	put_u32(b, 16, uint32_t(nl));
@@ -3675,47 +3206,46 @@ public:
 		Rect r = tile_rect(image_.layers[layer], tx, ty);
 		Grid g(image_.layers[layer], r.width, r.height);
 		if (len != g.size()) return misuse("the tile data has the wrong size");
-		Filter   policy = image_.layers[layer].filter;
+		Filter               policy = image_.layers[layer].filter;
+		bool                 automatic = policy == Filter::Auto && opt_.codec != 0;
+		bool                 with_plain = policy == Filter::None || policy == Filter::Auto;
+		bool                 with_predict = policy == Filter::Predict || automatic;
+		bool                 with_rans = policy == Filter::Rans || automatic;
+		std::vector<uint8_t> filtered, coded;
+		if (with_predict) filtered = predict_encode(image_.layers[layer], g, static_cast<const uint8_t *>(data));
+		if (with_rans && !rans_encode(image_.layers[layer], g, static_cast<const uint8_t *>(data), coded)) {
+			if (!automatic) return fail(Status::Limit, "the tile is too large for the rANS filter");
+			with_rans = false;
+		}
 		bool     real_codec = opt_.codec != 0 && opt_.codec != binpazer::codec::Stored;
 		uint64_t at = wp_->offset();
 		uint16_t flags = binpazer::flag::Critical | (opt_.crc ? binpazer::flag::HasCrc : 0);
-
-		if (policy == Filter::Rans) {
-			std::vector<uint8_t> encoded = rans_encode(image_.layers[layer], g, static_cast<const uint8_t *>(data));
-			if (encoded.size() > 0xFFFFFFFFull) return fail(Status::Invalid, "the encoded tile is too large");
-			if (opt_.codec == 0) {
-				wp_->block(tile_type_id_, flags, encoded.data(), encoded.size());
-			} else if (!real_codec) {
-				wp_->compressed_block(tile_type_id_, flags, opt_.codec, encoded.data(), encoded.size(), encoded.size());
-			} else {
-				if (!opt_.codecs.compress) return fail(Status::Codec, "the writer has no codec hooks");
-				auto enc = opt_.codecs.compress(opt_.codec, encoded.data(), encoded.size());
-				if (!enc) return fail(Status::Codec, "codec " + std::to_string(opt_.codec) + " did not encode the tile");
-				wp_->compressed_block(tile_type_id_, flags, opt_.codec, enc->data(), enc->size(), encoded.size());
-			}
-			if (check_container() != Status::Ok) return status_;
-			*entry = at | uint64_t(Filter::Rans);
-			return Status::Ok;
-		}
-
-		bool                 with_plain = policy != Filter::Predict;
-		bool                 with_predict = policy == Filter::Predict || (policy == Filter::Auto && opt_.codec != 0);
-		std::vector<uint8_t> filtered;
-		if (with_predict) filtered = predict_encode(image_.layers[layer], g, static_cast<const uint8_t *>(data));
 		std::optional<std::vector<uint8_t>> enc_plain, enc_predict;
-		if (real_codec) {
+		if (real_codec && (with_plain || with_predict)) {
 			if (!opt_.codecs.compress) return fail(Status::Codec, "the writer has no codec hooks");
 			if (with_plain) enc_plain = opt_.codecs.compress(opt_.codec, data, len);
 			if (with_predict) enc_predict = opt_.codecs.compress(opt_.codec, filtered.data(), filtered.size());
 			if ((with_plain && !enc_plain) || (with_predict && !enc_predict))
 				return fail(Status::Codec, "codec " + std::to_string(opt_.codec) + " did not encode the tile");
 		}
-		uint64_t    plain_cost = real_codec && with_plain ? enc_plain->size() : len;
-		uint64_t    predict_cost = real_codec && with_predict ? enc_predict->size() : filtered.size();
-		bool        predict = with_predict && (!with_plain || predict_cost < plain_cost);
+		// The size of a candidate is the length of its block payload, so an envelope counts its header.
+		uint64_t envelope = opt_.codec != 0 ? BINPAZER_ENVELOPE_FIXED_SIZE : 0;
+		uint64_t plain_cost = envelope + (real_codec && with_plain ? enc_plain->size() : len);
+		uint64_t predict_cost = envelope + (real_codec && with_predict ? enc_predict->size() : filtered.size());
+		// The smallest block wins, and a tie goes to the lower filter id. A rANS tile takes no envelope.
+		Filter   use = with_plain ? Filter::None : with_predict ? Filter::Predict : Filter::Rans;
+		uint64_t cost = with_plain ? plain_cost : with_predict ? predict_cost : coded.size();
+		if (with_plain && with_predict && predict_cost < cost) {
+			use = Filter::Predict;
+			cost = predict_cost;
+		}
+		if (with_rans && coded.size() < cost) use = Filter::Rans;
+		bool        predict = use == Filter::Predict;
 		const void *body = predict ? filtered.data() : data;
 		uint64_t    body_len = predict ? filtered.size() : len;
-		if (opt_.codec == 0) {
+		if (use == Filter::Rans) {
+			wp_->block(tile_type_id_, flags, coded.data(), coded.size());
+		} else if (opt_.codec == 0) {
 			wp_->block(tile_type_id_, flags, body, body_len);
 		} else if (!real_codec) {
 			wp_->compressed_block(tile_type_id_, flags, opt_.codec, body, body_len, body_len);
@@ -3724,7 +3254,7 @@ public:
 			wp_->compressed_block(tile_type_id_, flags, opt_.codec, enc.data(), enc.size(), body_len);
 		}
 		if (check_container() != Status::Ok) return status_;
-		*entry = at | (predict ? uint64_t(Filter::Predict) : 0);
+		*entry = at | uint64_t(use);
 		return Status::Ok;
 	}
 
@@ -3740,14 +3270,21 @@ public:
 		Rect a = tile_rect(image_.layers[layer], tx, ty), b = tile_rect(image_.layers[from_layer], from_tx, from_ty);
 		const Layer &to = image_.layers[layer], &src = image_.layers[from_layer];
 		Filter       used = Filter(*from & 7);
+		// A rANS block decodes by channel, so both layers need the same samples in the same order.
 		if (used == Filter::Rans) {
-			if (!detail::rans_compatible(to, a.width, a.height, src, b.width, b.height))
-				return misuse("the two tiles are not compatible for rans sharing");
-		} else if (Grid(to, a.width, a.height).size() != Grid(src, b.width, b.height).size() ||
-		           stored_size(to, Grid(to, a.width, a.height), used) !=
-		               stored_size(src, Grid(src, b.width, b.height), used)) {
-			return misuse("the two tiles have different data sizes");
+			std::vector<std::pair<SampleType, unsigned>> x, y;
+			for (const Channel &c : to.channels)
+				if (c.type != SampleType::Pad) x.emplace_back(c.type, c.bits);
+			for (const Channel &c : src.channels)
+				if (c.type != SampleType::Pad) y.emplace_back(c.type, c.bits);
+			if (a.width != b.width || a.height != b.height || x != y)
+				return misuse("the two tiles have different samples");
+			*entry = *from;
+			return Status::Ok;
 		}
+		if (Grid(to, a.width, a.height).size() != Grid(src, b.width, b.height).size() ||
+		    stored_size(to, Grid(to, a.width, a.height), used) != stored_size(src, Grid(src, b.width, b.height), used))
+			return misuse("the two tiles have different data sizes");
 		*entry = *from;
 		return Status::Ok;
 	}
@@ -3761,18 +3298,18 @@ public:
 		Grid         whole(l, l.width, l.height);
 		if (len != whole.size()) return misuse("the layer data has the wrong size");
 		if (l.width == 0 || l.height == 0) return Status::Ok;
-		const uint8_t *src = static_cast<const uint8_t *>(data);
-		uint32_t       tw = tile_width(l), th = tile_height(l);
-		Grid           full_grid(l, std::min(tw, l.width), std::min(th, l.height));
+		const uint8_t       *src = static_cast<const uint8_t *>(data);
+		uint32_t             tw = tile_width(l), th = tile_height(l);
+		Grid                 full_grid(l, std::min(tw, l.width), std::min(th, l.height));
 		std::vector<uint8_t> full_fill;
 		if (sparse) full_fill = fill_data(l, full_grid);
 		std::vector<uint8_t> tile;
 		for (uint32_t ty = 0; ty < tiles_y(l); ++ty) {
 			for (uint32_t tx = 0; tx < tiles_x(l); ++tx) {
 				if (tile_offset(layer, tx, ty) != 0) continue;
-				Rect r = tile_rect(l, tx, ty);
-				bool full = r.width == full_grid.width() && r.height == full_grid.height();
-				Grid edge_grid;
+				Rect        r = tile_rect(l, tx, ty);
+				bool        full = r.width == full_grid.width() && r.height == full_grid.height();
+				Grid        edge_grid;
 				const Grid &g = full ? full_grid : (edge_grid = Grid(l, r.width, r.height));
 				tile.resize(size_t(g.size()));
 				copy_region(g, tile.data(), 0, 0, whole, src, r.x, r.y, r.width, r.height);
@@ -3926,25 +3463,11 @@ public:
 		const Layer &l = image_.layers[layer];
 		Rect         r = tile_rect(l, tx, ty);
 		Grid         g(l, r.width, r.height);
-		Filter       used = tile_filter(layer, tx, ty);
-		if (used == Filter::Rans) {
-			uint64_t work = rans_work_bytes(l, r.width, r.height);
-			if (g.size() > opt_.max_alloc || work > opt_.max_alloc)
-				return note(Status::Limit, "the tile is larger than max_alloc");
-			uint64_t at = tile_offset(layer, tx, ty);
-			if (at == 0) {
-				out = fill_data(l, g);
-				return Status::Ok;
-			}
-			Status s = read_block(at, 0, false, scratch_filtered_);
-			if (s != Status::Ok) return s;
-			out.assign(size_t(g.size()), 0);
-			if (!rans_decode(l, g, scratch_filtered_.data(), scratch_filtered_.size(), out.data()))
-				return note(Status::Format, "a tile has invalid rans data");
-			return Status::Ok;
-		}
-		// The predict filter holds three rows of words while it runs.
+		Filter   used = tile_filter(layer, tx, ty);
+		// The predict filter holds a few rows of words while it runs.
 		uint64_t rows = used == Filter::Predict ? uint64_t(r.width) * 24 : 0;
+		// The rANS filter holds one stripe of blocks while it runs.
+		if (used == Filter::Rans) rows = uint64_t(r.width) * 8 * kRansBlock;
 		if (g.size() > opt_.max_alloc || stored_size(l, g, used) > opt_.max_alloc || rows > opt_.max_alloc)
 			return note(Status::Limit, "the tile is larger than max_alloc");
 		uint64_t at = tile_offset(layer, tx, ty);
@@ -3952,11 +3475,21 @@ public:
 			out = fill_data(l, g);
 			return Status::Ok;
 		}
-		if (used != Filter::Predict) return read_block(at, g.size(), true, out);
-		Status s = read_block(at, stored_size(l, g, used), true, scratch_filtered_);
+		if (used == Filter::Rans) {
+			std::vector<uint8_t> coded;
+			Status               s = read_block(at, 0, coded, true);
+			if (s != Status::Ok) return s;
+			out.assign(size_t(g.size()), 0);
+			if (!rans_decode(l, g, coded.data(), coded.size(), out.data()))
+				return note(Status::Format, "a tile has rANS data that SPEC.md does not allow");
+			return Status::Ok;
+		}
+		if (used != Filter::Predict) return read_block(at, g.size(), out);
+		std::vector<uint8_t> filtered;
+		Status               s = read_block(at, stored_size(l, g, used), filtered);
 		if (s != Status::Ok) return s;
 		out.assign(size_t(g.size()), 0);
-		if (!predict_decode(l, g, scratch_filtered_.data(), scratch_filtered_.size(), out.data()))
+		if (!predict_decode(l, g, filtered.data(), filtered.size(), out.data()))
 			return note(Status::Format, "a tile has a predictor that SPEC.md does not list");
 		return Status::Ok;
 	}
@@ -3970,18 +3503,14 @@ public:
 		if (whole.size() > opt_.max_alloc) return note(Status::Limit, "the layer is larger than max_alloc");
 		out.assign(size_t(whole.size()), 0);
 		if (l.width == 0 || l.height == 0) return Status::Ok;
-		uint32_t             tw = tile_width(l), th = tile_height(l);
-		Grid                 full_grid(l, std::min(tw, l.width), std::min(th, l.height));
 		std::vector<uint8_t> tile;
 		for (uint32_t ty = 0; ty < tiles_y(l); ++ty) {
 			for (uint32_t tx = 0; tx < tiles_x(l); ++tx) {
 				Status s = read_tile(layer, tx, ty, tile);
 				if (s != Status::Ok) return s;
-				Rect        r = tile_rect(l, tx, ty);
-				bool        full = r.width == full_grid.width() && r.height == full_grid.height();
-				Grid        edge_grid;
-				const Grid &g = full ? full_grid : (edge_grid = Grid(l, r.width, r.height));
-				copy_region(whole, out.data(), r.x, r.y, g, tile.data(), 0, 0, r.width, r.height);
+				Rect r = tile_rect(l, tx, ty);
+				copy_region(whole, out.data(), r.x, r.y, Grid(l, r.width, r.height), tile.data(), 0, 0, r.width,
+				            r.height);
 			}
 		}
 		return Status::Ok;
@@ -4051,6 +3580,23 @@ private:
 		if (r_.header_flags & BINPAZER_HEADER_FLAG_APPENDABLE) {
 			fatal(Status::Format, "an refimg file is not appendable");
 			return;
+		}
+		// A file from a stream has no length in its header, and the binpazer C core then does not look for the footer.
+		// This reader knows the input size, so it finds the footer and the Block Index itself, as SPEC.md asks.
+		if (r_.file_length == BINPAZER_FILE_LENGTH_UNKNOWN && opt_.input_size >= 16) {
+			uint8_t  footer[16];
+			uint64_t at = opt_.input_size - 16;
+			if (io_.seek(at) && io_.read(footer, 16) == 16 && std::memcmp(footer + 8, "rezapnib", 8) == 0 &&
+			    detail::get_u64(footer) % 8 == 0 && detail::get_u64(footer) < at) {
+				r_.index_offset = detail::get_u64(footer);
+				r_.has_index = 1;
+				r_.blocks_end = at;
+			}
+			// The core goes on from the place where it stopped.
+			if (!io_.seek(r_.offset)) {
+				fatal(Status::Io, "binpazer footer: the input does not seek");
+				return;
+			}
 		}
 		// A file that lost its end still holds whole blocks, so the length in its header is the check.
 		if (opt_.input_size != 0 && r_.file_length != BINPAZER_FILE_LENGTH_UNKNOWN && r_.file_length != opt_.input_size) {
@@ -4126,7 +3672,8 @@ private:
 		}
 	}
 
-	Status read_block(uint64_t at, uint64_t size, bool fixed_size, std::vector<uint8_t> &out) {
+	// With `any`, the block gives its own length, and `size` is not used.
+	Status read_block(uint64_t at, uint64_t size, std::vector<uint8_t> &out, bool any = false) {
 		binpazer_block b{};
 		if (binpazer_reader_at(&r_, entries_.data(), entries_.size(), at, &b) != BINPAZER_OK)
 			return container_error("tile block");
@@ -4135,36 +3682,30 @@ private:
 		if (b.flags & BINPAZER_FLAG_LARGE_MODE) return note(Status::Format, "a tile block is in large mode");
 		if (!in_input(b)) return note(Status::Format, "a tile block runs past the end of the input");
 		if (!(b.flags & BINPAZER_FLAG_COMPRESSED)) {
-			if (fixed_size) {
-				if (b.payload_len != size) return note(Status::Format, "a tile block has the wrong length");
-			} else if (b.payload_len > opt_.max_alloc) {
-				return note(Status::Limit, "a tile block is larger than max_alloc");
-			}
-			out.resize(size_t(b.payload_len));
+			if (any) size = b.payload_len;
+			if (size > opt_.max_alloc) return note(Status::Limit, "a tile block is larger than max_alloc");
+			if (b.payload_len != size) return note(Status::Format, "a tile block has the wrong length");
+			out.resize(size_t(size));
 			if (binpazer_reader_read_payload(&r_, &b, out.data(), out.size()) != BINPAZER_OK)
 				return container_error("tile block");
 			return Status::Ok;
 		}
 		if (b.payload_len > opt_.max_alloc) return note(Status::Limit, "a tile block is larger than max_alloc");
-		scratch_stored_.resize(size_t(b.payload_len));
-		if (binpazer_reader_read_payload(&r_, &b, scratch_stored_.data(), scratch_stored_.size()) != BINPAZER_OK)
+		std::vector<uint8_t> stored(size_t(b.payload_len));
+		if (binpazer_reader_read_payload(&r_, &b, stored.data(), stored.size()) != BINPAZER_OK)
 			return container_error("tile block");
 		binpazer::Compression c{};
-		if (binpazer_compression_parse(scratch_stored_.data(), scratch_stored_.size(), &c) != BINPAZER_OK)
+		if (binpazer_compression_parse(stored.data(), stored.size(), &c) != BINPAZER_OK)
 			return note(Status::Format, "a tile block has a bad Compression Envelope");
-		if (fixed_size) {
-			if (c.uncompressed_length != size) return note(Status::Format, "a tile decodes to the wrong length");
-		} else {
-			if (c.uncompressed_length > 0xFFFFFFFFull) return note(Status::Format, "a tile decodes to too many bytes");
-			if (c.uncompressed_length > opt_.max_alloc) return note(Status::Limit, "a tile is larger than max_alloc");
-			size = c.uncompressed_length;
-		}
+		if (any) size = c.uncompressed_length;
+		if (size > opt_.max_alloc) return note(Status::Limit, "a tile decodes to more than max_alloc");
+		if (c.uncompressed_length != size) return note(Status::Format, "a tile decodes to the wrong length");
 		// A tile of pad channels alone filters to no bytes, and a codec has nothing to decode.
 		if (size == 0) {
 			out.clear();
 			return Status::Ok;
 		}
-		const uint8_t *body = scratch_stored_.data() + c.header_size;
+		const uint8_t *body = stored.data() + c.header_size;
 		if (c.codec_id == binpazer::codec::Stored) {
 			if (c.stored_length != size) return note(Status::Format, "a stored tile has the wrong length");
 			out.assign(body, body + size);
@@ -4184,8 +3725,6 @@ private:
 	std::vector<binpazer_type_entry>   entries_;
 	Image                              image_;
 	std::vector<std::vector<uint64_t>> tiles_;
-	std::vector<uint8_t>               scratch_filtered_;
-	std::vector<uint8_t>               scratch_stored_;
 	uint64_t                           directory_offset_ = 0;
 	size_t                             mem_pos_ = 0;
 	Status                             status_ = Status::Ok;

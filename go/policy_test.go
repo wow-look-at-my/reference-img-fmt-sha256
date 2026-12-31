@@ -31,7 +31,7 @@ func TestSampleTileFilters(t *testing.T) {
 	for name, padded := range map[string]Filter{
 		"sample.refimg": FilterNone, "sample-stored.refimg": FilterNone, "sample-predict.refimg": FilterPredict,
 		"sample-auto.refimg": FilterPredict, "cpp-deflate.refimg": FilterPredict,
-		"cpp-zstd.refimg": FilterPredict, "cpp-lz4.refimg": FilterPredict,
+		"cpp-zstd.refimg": FilterPredict, "cpp-lz4.refimg": FilterPredict, "sample-rans.refimg": FilterRans,
 	} {
 		r := mustOpen(t, readFixture(t, name))
 		assert.Equal(t, []Filter{padded}, tileFilters(r, paddedLayer), name)
@@ -40,8 +40,13 @@ func TestSampleTileFilters(t *testing.T) {
 			switch name {
 			case "sample-predict.refimg":
 				assert.NotContains(t, tileFilters(r, li), FilterNone, li)
+				assert.NotContains(t, tileFilters(r, li), FilterRans, li)
+			case "sample-rans.refimg":
+				assert.NotContains(t, tileFilters(r, li), FilterNone, li)
+				assert.NotContains(t, tileFilters(r, li), FilterPredict, li)
 			case "sample.refimg", "sample-stored.refimg":
 				assert.NotContains(t, tileFilters(r, li), FilterPredict, li)
+				assert.NotContains(t, tileFilters(r, li), FilterRans, li)
 			case "sample-auto.refimg":
 				if li != paddedLayer {
 					assert.NotContains(t, tileFilters(r, li), FilterPredict, li)
@@ -130,7 +135,20 @@ func policyFile(t *testing.T, codec uint16, filter Filter) (file, data []byte) {
 	return f.bytes, data
 }
 
-// With a codec, Auto keeps the smaller block of each tile.
+// blockSizes returns the payload length of each tile block of a file.
+func blockSizes(t *testing.T, file []byte) []uint64 {
+	t.Helper()
+	r := mustOpen(t, file)
+	var out []uint64
+	for tx := uint32(0); tx < r.Image().Layers[0].TilesX(); tx++ {
+		b, err := r.r.At(r.TileOffset(0, tx, 0))
+		require.NoError(t, err)
+		out = append(out, b.PayloadLen)
+	}
+	return out
+}
+
+// With a codec, Auto keeps the smallest block of each tile.
 func TestAutoKeepsTheSmallerBlock(t *testing.T) {
 	for _, codec := range everyCodec {
 		auto, data := policyFile(t, codec, FilterAuto)
@@ -141,15 +159,52 @@ func TestAutoKeepsTheSmallerBlock(t *testing.T) {
 		got, err := r.ReadLayer(0)
 		require.NoError(t, err)
 		require.True(t, bytes.Equal(data, got))
-		want := []Filter{FilterNone, FilterPredict, FilterNone, FilterPredict}
-		if codec == binpazer.CodecStored {
-			want = []Filter{FilterNone, FilterNone, FilterNone, FilterNone} // the predictor bytes cost space
+		rans, _ := policyFile(t, codec, FilterRans)
+		sizes := [][]uint64{blockSizes(t, none), blockSizes(t, predict), blockSizes(t, rans)}
+		filters := tileFilters(r, 0)
+		for tile, filter := range filters {
+			want := 0
+			for i := range sizes {
+				if sizes[i][tile] < sizes[want][tile] {
+					want = i
+				}
+			}
+			assert.Equal(t, FilterNone+Filter(want), filter, "codec %d tile %d", codec, tile)
 		}
-		assert.Equal(t, want, tileFilters(r, 0), "codec %d", codec)
+		if codec == binpazer.CodecStored {
+			assert.Equal(t, []Filter{FilterNone, FilterRans, FilterNone, FilterRans}, filters)
+		}
 		c, err := binpazer.NewReader(bytes.NewReader(auto))
 		require.NoError(t, err)
 		assert.Equal(t, uint16(binpazer.VersionMinorCompression), c.VersionMinor)
 	}
+}
+
+// The envelope of a plain tile counts against it, and an equal size keeps the plain tile.
+func TestAutoCountsTheEnvelope(t *testing.T) {
+	decided, tied := 0, 0
+	for width := uint32(1); width < 100; width++ {
+		img := Image{Layers: []Layer{{Name: "v", Width: width, Height: 1, Channels: []Channel{{Name: "v", Type: UInt, Bits: 8}}}}}
+		data := make([]byte, width)
+		coded, ok := RansEncode(&img.Layers[0], NewGrid(&img.Layers[0], width, 1), data)
+		require.True(t, ok)
+		want := FilterNone
+		switch plain := len(data) + 16; {
+		case len(coded) < plain:
+			want = FilterRans
+			if len(coded) >= len(data) {
+				decided++
+			}
+		case len(coded) == plain:
+			tied++
+		}
+		w, err := NewWriter(&memFile{}, img, &WriterOptions{Codec: binpazer.CodecStored})
+		require.NoError(t, err)
+		require.NoError(t, w.WriteLayer(0, data, false))
+		assert.Equal(t, want, w.TileFilter(0, 0, 0), "width %d", width)
+	}
+	assert.Positive(t, decided, "no tile needs the envelope to select rANS")
+	assert.Positive(t, tied, "no tile has a tie")
 }
 
 // Each block of an Auto file is the block that the fixed policy writes.
@@ -174,22 +229,24 @@ func TestAutoBlocksEqualFixedBlocks(t *testing.T) {
 	}
 }
 
-// A layer of pad channels alone has an empty tile after the filter.
-func TestPredictPadLayer(t *testing.T) {
-	img := Image{Layers: []Layer{{
-		Name: "pads", Width: 3, Height: 2, Filter: FilterPredict, Channels: []Channel{{Type: Pad, Bits: 8}},
-	}}}
-	for _, codec := range append([]uint16{0}, everyCodec...) {
-		f := &memFile{}
-		w, err := NewWriter(f, img, &WriterOptions{Codec: codec})
-		require.NoError(t, err)
-		require.NoError(t, w.WriteLayer(0, make([]byte, 6), false))
-		require.NoError(t, w.Finish())
-		r := mustOpen(t, f.bytes)
-		require.Equal(t, FilterPredict, r.TileFilter(0, 0, 0))
-		got, err := r.ReadLayer(0)
-		require.NoError(t, err, "codec %d", codec)
-		assert.Equal(t, make([]byte, 6), got)
+// A layer of pad channels alone has an empty tile after a filter.
+func TestFilteredPadLayer(t *testing.T) {
+	for _, filter := range []Filter{FilterPredict, FilterRans} {
+		img := Image{Layers: []Layer{{
+			Name: "pads", Width: 3, Height: 2, Filter: filter, Channels: []Channel{{Type: Pad, Bits: 8}},
+		}}}
+		for _, codec := range append([]uint16{0}, everyCodec...) {
+			f := &memFile{}
+			w, err := NewWriter(f, img, &WriterOptions{Codec: codec})
+			require.NoError(t, err)
+			require.NoError(t, w.WriteLayer(0, make([]byte, 6), false))
+			require.NoError(t, w.Finish())
+			r := mustOpen(t, f.bytes)
+			require.Equal(t, filter, r.TileFilter(0, 0, 0))
+			got, err := r.ReadLayer(0)
+			require.NoError(t, err, "codec %d", codec)
+			assert.Equal(t, make([]byte, 6), got)
+		}
 	}
 	got, err := decodeEnvelope(envelope(999, 0, 1, 2, 3), 0)
 	require.NoError(t, err, "no codec runs for an empty tile")

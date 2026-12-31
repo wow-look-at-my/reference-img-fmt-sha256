@@ -31,6 +31,8 @@ int main(int argc, char **argv) {
 	ok = save(dir + "/sample-stored.refimg", fixture::write_sample(binpazer::codec::Stored, refimg::Filter::None)) && ok;
 	ok = save(dir + "/sample-predict.refimg", fixture::write_sample(binpazer::codec::Stored, refimg::Filter::Predict)) && ok;
 	ok = save(dir + "/sample-auto.refimg", fixture::write_sample(binpazer::codec::Stored, refimg::Filter::Auto)) && ok;
+	ok = save(dir + "/sample-rans.refimg", fixture::write_sample(0, refimg::Filter::Rans)) && ok;
+	ok = save(dir + "/blocks-rans.refimg", fixture::write_blocks()) && ok;
 	// The bytes of these depend on the codec library. Other implementations decode them and never compare them.
 	refimg::Codecs codecs = refimg::binpazer_codecs();
 	ok = save(dir + "/cpp-deflate.refimg", fixture::write_sample(binpazer::codec::Deflate, refimg::Filter::Auto, codecs)) && ok;

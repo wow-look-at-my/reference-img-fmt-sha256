@@ -117,21 +117,5 @@ int main(int argc, char **argv) {
 	std::vector<uint8_t> data;
 	CHECK(r.read_layer(0, data) == Status::Crc);
 
-	// Filter::Rans works both without any codec and inside a binpazer Compression Envelope.
-	for (uint16_t codec : {uint16_t(0), uint16_t(binpazer::codec::Stored), uint16_t(binpazer::codec::Zstd)}) {
-		std::vector<uint8_t> rf = fixture::write_sample(codec, Filter::Rans, binpazer_codecs());
-		CHECK(!rf.empty());
-		ReaderOptions ro;
-		ro.codecs = binpazer_codecs();
-		Reader rr(rf.data(), rf.size(), ro);
-		CHECK(rr.ok());
-		if (!rr.ok()) continue;
-		for (size_t li = 0; li < want.layers.size(); ++li) {
-			std::vector<uint8_t> back;
-			CHECK(rr.read_layer(li, back) == Status::Ok);
-			CHECK(back == fixture::layer_data(want, li));
-		}
-	}
-
 	return finish_tests("refimg codecs");
 }

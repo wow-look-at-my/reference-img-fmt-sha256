@@ -149,27 +149,17 @@ func BuildDirectory(img *Image, tiles [][]uint64) ([]byte, error) {
 		regions[i].channels = d.reserve(uint64(len(img.Layers[i].Channels))*channelRecordSize, 8)
 		regions[i].attributes = d.reserve(uint64(len(img.Layers[i].Attributes))*attributeRecordSize, 8)
 	}
-	usesRans := false
 	for i := range tiles {
 		if len(tiles[i]) != 0 {
 			regions[i].tiles = d.reserve(uint64(len(tiles[i]))*8, 8)
-		}
-		for _, entry := range tiles[i] {
-			if entry != 0 && entry&entryFilterBits == entryRans {
-				usesRans = true
-			}
 		}
 	}
 	if !d.grow() {
 		return nil, invalid("the directory is too large")
 	}
 
-	minor := VersionMinor
-	if usesRans {
-		minor = VersionMinorRans
-	}
 	d.u16(0, VersionMajor)
-	d.u16(2, minor)
+	d.u16(2, VersionMinor)
 	d.u32(8, img.Width)
 	d.u32(12, img.Height)
 	d.u32(16, uint32(len(img.Layers)))

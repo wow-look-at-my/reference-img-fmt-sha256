@@ -1,581 +1,305 @@
-// The rans tile filter (filter 2), shared with reference-video-fmt.
+// The rANS tile filter: the parts that both directions share, and the encoder.
 
 package refimg
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
+	"slices"
 )
 
 const (
-	ransBlock         = 16
-	ransCtxs          = 8
-	ransDirect        = 16
-	ransMaxTokenCount = 72
-	ransScaleBits     = 11
-	ransScale         = 1 << ransScaleBits
-	ransLow           = 1 << 15
-	ransStates        = 32
+	ransSide      = 64 // the side of a block
+	ransArea      = ransSide * ransSide
+	ransContexts  = 16
+	ransTokens    = 136
+	ransScaleBits = 11
+	ransScale     = 1 << ransScaleBits
+	ransLow       = 1 << 15
+
+	// ransColumnBytes is what a reader counts for each pixel of a tile width against its allocation limit.
+	ransColumnBytes = 8 * ransSide
 )
 
-// RansWorkBytes returns the decoder working memory bound for a FilterRans tile, or TooLarge.
-func RansWorkBytes(l *Layer, width, height uint32) uint64 {
-	var planes uint64
-	for i := range l.Channels {
-		if c := &l.Channels[i]; c.Type != Pad {
-			if c.Bits > 32 {
-				planes += 2
-			} else {
-				planes++
-			}
-		}
+// ransToken returns the token of a coded sample and the count of raw bits that follow it.
+func ransToken(coded uint64) (token byte, raw uint) {
+	if coded < 16 {
+		return byte(coded), 0
 	}
-	if planes == 0 || width == 0 || height == 0 {
-		return 0
-	}
-	// 8 decode tables (64 KiB) + 17-row coded/key strips (136 bytes/col) per internal plane.
-	perPlane := addSat(65536, mulSat(uint64(width), 136))
-	return mulSat(planes, perPlane)
+	n := uint(bits.Len64(coded)) - 1
+	return byte(16 + 2*(n-4) + uint(coded>>(n-1)&1)), n - 1
 }
 
-type ransPlane struct {
-	chanIdx int
-	typ     SampleType
-	bits    uint
-	mask    uint32
-	ref     int
-	splitLo bool
-	splitHi bool
+// ransTokenLimit returns the most tokens that a table of a channel of n bits can have.
+func ransTokenLimit(n uint) int {
+	if n < 4 {
+		return 1 << n
+	}
+	return int(2*n + 8)
 }
 
-func ransPlanes(l *Layer) []ransPlane {
-	out := make([]ransPlane, 0, len(l.Channels))
-	for ci := range l.Channels {
-		ch := &l.Channels[ci]
-		if ch.Type == Pad {
-			continue
+// ransContext returns the context of pixel (x, y) of a block of width w. It reads
+// the row above, or the pixel to the left in the first row.
+func ransContext(tokens []byte, w, x, y int) int {
+	c := 0
+	if y > 0 {
+		above := tokens[(y-1)*w : y*w]
+		u := int(above[x])
+		left, right := u, u
+		if x > 0 {
+			left = int(above[x-1])
 		}
-		if ch.Bits <= 32 {
-			ref := -1
-			for q := len(out) - 1; q >= 0; q-- {
-				if !out[q].splitLo && !out[q].splitHi && out[q].typ == ch.Type && out[q].bits == uint(ch.Bits) {
-					ref = q
-					break
-				}
-			}
-			out = append(out, ransPlane{
-				chanIdx: ci,
-				typ:     ch.Type,
-				bits:    uint(ch.Bits),
-				mask:    ransBitMask32(uint(ch.Bits)),
-				ref:     ref,
-			})
-		} else {
-			hiBits := uint(ch.Bits - 32)
-			out = append(out,
-				ransPlane{
-					chanIdx: ci,
-					typ:     ch.Type,
-					bits:    32,
-					mask:    0xFFFFFFFF,
-					ref:     -1,
-					splitLo: true,
-				},
-				ransPlane{
-					chanIdx: ci,
-					typ:     ch.Type,
-					bits:    hiBits,
-					mask:    ransBitMask32(hiBits),
-					ref:     -1,
-					splitHi: true,
-				},
-			)
+		if x+1 < w {
+			right = int(above[x+1])
+		}
+		c = max(u, (left+right+1)/2)
+	} else if x > 0 {
+		c = int(tokens[x-1])
+	}
+	if c < 8 {
+		return c / 2
+	}
+	return min(ransContexts-1, 4+(c-8)/4)
+}
+
+// ransPredictor returns the predictor of row y. In the first row the later ones all equal left.
+func ransPredictor(predictor, y int) int {
+	if y == 0 {
+		return min(predictor, predictLeft)
+	}
+	return predictor
+}
+
+func ransBlocks(extent uint32) uint64 { return (uint64(extent) + ransSide - 1) / ransSide }
+
+// ransBlockRect returns the pixels of block b of the tile.
+func ransBlockRect(g *Grid, b uint64) Rect {
+	columns := ransBlocks(g.width)
+	x, y := uint32(b%columns)*ransSide, uint32(b/columns)*ransSide
+	return Rect{X: x, Y: y, Width: min(ransSide, g.width-x), Height: min(ransSide, g.height-y)}
+}
+
+// codedChannels lists the channels that are not pad.
+func codedChannels(l *Layer) []int {
+	var out []int
+	for c := range l.Channels {
+		if l.Channels[c].Type != Pad {
+			out = append(out, c)
 		}
 	}
 	return out
 }
 
-func ransCompatible(a *Layer, aw, ah uint32, b *Layer, bw, bh uint32) bool {
-	if aw != bw || ah != bh {
-		return false
-	}
-	ia, ib := 0, 0
-	for {
-		for ia < len(a.Channels) && a.Channels[ia].Type == Pad {
-			ia++
-		}
-		for ib < len(b.Channels) && b.Channels[ib].Type == Pad {
-			ib++
-		}
-		if ia == len(a.Channels) || ib == len(b.Channels) {
-			return ia == len(a.Channels) && ib == len(b.Channels)
-		}
-		if a.Channels[ia].Type != b.Channels[ib].Type || a.Channels[ia].Bits != b.Channels[ib].Bits {
-			return false
-		}
-		ia++
-		ib++
-	}
-}
-
-func ransBitMask32(n uint) uint32 {
-	if n >= 32 {
-		return 0xFFFFFFFF
-	}
-	return uint32(1)<<n - 1
-}
-
-func ransWrapSigned(d uint32, n uint) int32 {
-	if n >= 32 {
-		return int32(d)
-	}
-	sign := uint32(1) << (n - 1)
-	return int32((d ^ sign) - sign)
-}
-
-func ransUabs(v int32) uint32 {
-	if v < 0 {
-		return 0 - uint32(v)
-	}
-	return uint32(v)
-}
-
-func ransResCost(r int32) uint64 {
-	if r == 0 {
-		return 1
-	}
-	return 4 + 2*uint64(bits.Len32(ransUabs(r)))
-}
-
-func ransMed(a, b, c uint32) uint32 {
-	lo, hi := min(a, b), max(a, b)
-	if c >= hi {
-		return lo
-	}
-	if c <= lo {
-		return hi
-	}
-	return a + b - c
-}
-
-func ransZigzag(v int32) uint32 {
-	if v < 0 {
-		return (uint32(v) << 1) ^ ^uint32(0)
-	}
-	return uint32(v) << 1
-}
-
-func ransUnzigzag(u uint32) int32 {
-	return int32((u >> 1) ^ (0 - (u & 1)))
-}
-
-func ransTokenOf(u uint32) (tok uint, extra uint) {
-	if u < ransDirect {
-		return uint(u), 0
-	}
-	n := uint(bits.Len32(u)) - 1
-	extra = n - 1
-	tok = ransDirect + (n-4)*2 + uint((u>>(n-1))&1)
-	return tok, extra
-}
-
-func ransTokenBits(tok uint) uint {
-	if tok < ransDirect {
-		return 0
-	}
-	return 3 + ((tok - ransDirect) >> 1)
-}
-
-func ransTokenValue(tok uint, raw uint32) uint32 {
-	if tok < ransDirect {
-		return uint32(tok)
-	}
-	t := tok - ransDirect
-	n := 4 + (t >> 1)
-	return (uint32(1) << n) | (uint32(t&1) << (n - 1)) | raw
-}
-
-func ransMaxTokens(n uint) uint {
-	tok, _ := ransTokenOf(ransBitMask32(n))
-	return tok + 1
-}
-
-func ransValueCtx(side uint64, up uint32) uint {
-	t := side + uint64(up)
-	if t < 3 {
-		return uint(t)
-	}
-	c := 1 + uint(bits.Len64(t-1))
-	if c >= ransCtxs {
-		return ransCtxs - 1
-	}
-	return c
-}
-
-type ransProb struct {
-	fast uint16
-	slow uint16
-}
-
-func newRansProb() ransProb { return ransProb{fast: 1 << 15, slow: 1 << 15} }
-
-func (p *ransProb) p15() uint32 { return (uint32(p.fast) + uint32(p.slow)) >> 2 }
-
-func (p *ransProb) update(bit uint32) {
-	if bit == 0 {
-		p.fast += uint16((65536 - uint32(p.fast)) >> 4)
-		p.slow += uint16((65536 - uint32(p.slow)) >> 7)
-	} else {
-		p.fast -= p.fast >> 4
-		p.slow -= p.slow >> 7
-	}
-}
-
-type ransRangeEncoder struct {
-	low       uint64
-	rng       uint32
-	cache     byte
-	cacheSize uint64
-	out       []byte
-}
-
-func newRansRangeEncoder() ransRangeEncoder {
-	return ransRangeEncoder{rng: 0xFFFFFFFF, cacheSize: 1}
-}
-
-func (e *ransRangeEncoder) shiftLow() {
-	if uint32(e.low) < 0xFF000000 || (e.low>>32) != 0 {
-		carry := byte(e.low >> 32)
-		b := e.cache
-		for {
-			e.out = append(e.out, b+carry)
-			b = 0xFF
-			e.cacheSize--
-			if e.cacheSize == 0 {
-				break
-			}
-		}
-		e.cache = byte(e.low >> 24)
-	}
-	e.cacheSize++
-	e.low = (e.low & 0x00FFFFFF) << 8
-}
-
-func (e *ransRangeEncoder) encode(p *ransProb, bit uint32) {
-	bound := (e.rng >> 15) * p.p15()
-	if bit == 0 {
-		e.rng = bound
-	} else {
-		e.low += uint64(bound)
-		e.rng -= bound
-	}
-	p.update(bit)
-	for e.rng < (1 << 24) {
-		e.rng <<= 8
-		e.shiftLow()
-	}
-}
-
-func (e *ransRangeEncoder) finish() []byte {
-	for range 5 {
-		e.shiftLow()
-	}
-	return e.out
-}
-
-type ransRangeDecoder struct {
-	data []byte
-	pos  int
-	rng  uint32
-	code uint32
-}
-
-func newRansRangeDecoder(data []byte) ransRangeDecoder {
-	d := ransRangeDecoder{data: data, rng: 0xFFFFFFFF}
-	for range 5 {
-		d.code = (d.code << 8) | d.next()
-	}
-	return d
-}
-
-func (d *ransRangeDecoder) next() uint32 {
-	var b byte
-	if d.pos < len(d.data) {
-		b = d.data[d.pos]
-	}
-	d.pos++
-	return uint32(b)
-}
-
-func (d *ransRangeDecoder) decode(p *ransProb) uint32 {
-	bound := (d.rng >> 15) * p.p15()
-	var bit uint32
-	if d.code < bound {
-		d.rng = bound
-	} else {
-		d.code -= bound
-		d.rng -= bound
-		bit = 1
-	}
-	p.update(bit)
-	for d.rng < (1 << 24) {
-		d.rng <<= 8
-		d.code = (d.code << 8) | d.next()
-	}
-	return bit
-}
-
-func (d *ransRangeDecoder) overrun() bool { return d.pos > len(d.data) }
-
-type ransBitWriter struct {
-	acc  uint64
-	fill uint
-	out  []byte
-}
-
-func (w *ransBitWriter) put(v uint32, n uint) {
-	w.acc |= uint64(v) << w.fill
-	w.fill += n
-	if w.fill >= 32 {
-		w.out = binary.LittleEndian.AppendUint32(w.out, uint32(w.acc))
-		w.acc >>= 32
-		w.fill -= 32
-	}
-}
-
-func (w *ransBitWriter) finish() []byte {
-	for w.fill > 0 {
-		w.out = append(w.out, byte(w.acc))
-		w.acc >>= 8
-		if w.fill > 8 {
-			w.fill -= 8
-		} else {
-			w.fill = 0
-		}
-	}
-	w.acc = 0
-	return w.out
-}
-
-type ransBitReader struct {
-	data []byte
-	pos  uint64
-}
-
-func (r *ransBitReader) get(n uint) uint32 {
-	at := r.pos >> 3
-	var v uint64
-	if at+8 <= uint64(len(r.data)) {
-		v = binary.LittleEndian.Uint64(r.data[at:])
-	} else {
-		for i := at; i < uint64(len(r.data)) && i < at+8; i++ {
-			v |= uint64(r.data[i]) << (8 * (i - at))
-		}
-	}
-	v = (v >> (r.pos & 7)) & ((uint64(1) << n) - 1)
-	r.pos += uint64(n)
-	return uint32(v)
-}
-
-func (r *ransBitReader) overrun() bool { return r.pos > uint64(len(r.data))*8 }
-
-type ransFreqTable struct {
-	freq  [ransMaxTokenCount]uint16
-	start [ransMaxTokenCount]uint16
-	used  bool
-}
-
-func ransNormalize(counts []uint32, ntok uint) ransFreqTable {
+// ransNormalize turns the token counts of one context into running sums of
+// frequencies that end at ransScale. It returns nil for a context with no token.
+func ransNormalize(counts *[ransTokens]uint64) []uint16 {
 	var total uint64
-	for i := uint(0); i < ntok; i++ {
-		total += uint64(counts[i])
+	used, most := 0, 0
+	for t, n := range counts {
+		total += n
+		if n > 0 {
+			used = t + 1
+		}
+		if n > counts[most] {
+			most = t
+		}
 	}
-	var t ransFreqTable
 	if total == 0 {
-		return t
+		return nil
 	}
-	t.used = true
+	freq := make([]int, used)
+	spare := ransScale
+	for t := range freq {
+		if counts[t] > 0 {
+			freq[t] = max(1, int(counts[t]*ransScale/total))
+		}
+		spare -= freq[t]
+	}
+	if spare > 0 {
+		freq[most] += spare
+	}
+	for spare < 0 {
+		top := 0
+		for t := range freq {
+			if freq[t] > freq[top] {
+				top = t
+			}
+		}
+		cut := min(-spare, freq[top]-1)
+		freq[top] -= cut
+		spare += cut
+	}
+	end := make([]uint16, used)
 	sum := 0
-	top := uint(0)
-	for i := uint(0); i < ntok; i++ {
-		if counts[i] == 0 {
-			continue
+	for t, f := range freq {
+		sum += f
+		end[t] = uint16(sum)
+	}
+	return end
+}
+
+// ransStep is one step of the state of a decoder.
+type ransStep struct{ start, freq uint32 }
+
+func ransSymbol(end []uint16, token byte) ransStep {
+	start := uint32(0)
+	if token > 0 {
+		start = uint32(end[token-1])
+	}
+	return ransStep{start, uint32(end[token]) - start}
+}
+
+func ransBits(k uint, v uint64) ransStep {
+	freq := uint32(1) << (ransScaleBits - k)
+	return ransStep{uint32(v) * freq, freq}
+}
+
+// rawWriter collects the raw bits of a stream, lowest bit first.
+type rawWriter struct {
+	words []uint16
+	size  uint
+}
+
+func (r *rawWriter) put(v uint64, n uint) {
+	for i := range n {
+		if r.size%16 == 0 {
+			r.words = append(r.words, 0)
 		}
-		f := max(uint64(1), (uint64(counts[i])*ransScale+total/2)/total)
-		t.freq[i] = uint16(f)
-		sum += int(t.freq[i])
-		if t.freq[i] > t.freq[top] {
-			top = i
+		r.words[len(r.words)-1] |= uint16(v>>i&1) << (r.size % 16)
+		r.size++
+	}
+}
+
+// ransFlush appends the stream of the steps and the raw bits. It takes the steps
+// from the last to the first, so a decoder meets them from the first to the last.
+func ransFlush(out []byte, steps []ransStep, raw *rawWriter) []byte {
+	x := uint32(ransLow)
+	words := slices.Clone(raw.words)
+	for i := len(steps) - 1; i >= 0; i-- {
+		s := steps[i]
+		if uint64(x) >= uint64(s.freq)<<20 {
+			words = append(words, uint16(x))
+			x >>= 16
 		}
+		x = x/s.freq*ransScale + x%s.freq + s.start
 	}
-	excess := sum - ransScale
-	if excess < int(t.freq[top]) {
-		t.freq[top] = uint16(int(t.freq[top]) - excess)
-	} else {
-		for i := uint(0); excess > 0; i = (i + 1) % ntok {
-			if t.freq[i] > 1 {
-				t.freq[i]--
-				excess--
-			}
-		}
-	}
-	var at uint32
-	for i := uint(0); i < ntok; i++ {
-		t.start[i] = uint16(at)
-		at += uint32(t.freq[i])
-	}
-	return t
-}
-
-type ransEncSymbol struct {
-	xMax  uint32
-	rcp   uint32
-	bias  uint32
-	cmpl  uint16
-	shift uint16
-}
-
-func (s *ransEncSymbol) init(start, freq uint32) {
-	s.xMax = ((ransLow >> ransScaleBits) << 16) * freq
-	s.cmpl = uint16(ransScale - freq)
-	if freq < 2 {
-		s.rcp = ^uint32(0)
-		s.shift = 0
-		s.bias = start + ransScale - 1
-	} else {
-		var sh uint32
-		for freq > (uint32(1) << sh) {
-			sh++
-		}
-		s.rcp = uint32(((uint64(1) << (sh + 31)) + uint64(freq) - 1) / uint64(freq))
-		s.shift = uint16(sh - 1)
-		s.bias = start
-	}
-}
-
-type ransEncoder struct {
-	xs  [ransStates]uint32
-	buf []byte
-	at  int
-}
-
-func newRansEncoder(buf []byte) ransEncoder {
-	e := ransEncoder{buf: buf, at: len(buf)}
-	for i := range e.xs {
-		e.xs[i] = ransLow
-	}
-	return e
-}
-
-func (e *ransEncoder) put(s *ransEncSymbol, state uint8) {
-	v := e.xs[state]
-	if v >= s.xMax {
-		e.at -= 2
-		binary.LittleEndian.PutUint16(e.buf[e.at:], uint16(v))
-		v >>= 16
-	}
-	q := uint32((uint64(v)*uint64(s.rcp))>>32) >> s.shift
-	e.xs[state] = v + s.bias + q*uint32(s.cmpl)
-}
-
-func (e *ransEncoder) flush() {
-	for k := ransStates - 1; k >= 0; k-- {
-		e.at -= 4
-		binary.LittleEndian.PutUint32(e.buf[e.at:], e.xs[k])
-	}
-}
-
-type ransDecoder struct {
-	xs   [ransStates]uint32
-	data []byte
-	pos  int
-}
-
-func newRansDecoder(data []byte) ransDecoder {
-	d := ransDecoder{data: data}
-	if len(data) > 0 {
-		for k := range d.xs {
-			lo := d.next()
-			hi := d.next()
-			d.xs[k] = lo | (hi << 16)
-		}
-	}
-	return d
-}
-
-func (d *ransDecoder) next() uint32 {
-	var w uint32
-	if d.pos+2 <= len(d.data) {
-		w = uint32(binary.LittleEndian.Uint16(d.data[d.pos:]))
-	}
-	d.pos += 2
-	return w
-}
-
-func (d *ransDecoder) take(state int, slots []uint32) uint {
-	x := d.xs[state]
-	s := slots[x&(ransScale-1)]
-	x = (((s>>7)&(ransScale-1))+1)*(x>>ransScaleBits) + (s >> 18)
-	if x < ransLow {
-		x = (x << 16) | d.next()
-	}
-	d.xs[state] = x
-	return uint(s & 127)
-}
-
-func (d *ransDecoder) overrun() bool { return d.pos > len(d.data) }
-
-func ransWriteTable(t *ransFreqTable, out []byte, ntok uint) []byte {
-	n := uint(0)
-	if t.used {
-		for i := uint(0); i < ntok; i++ {
-			if t.freq[i] != 0 {
-				n = i + 1
-			}
-		}
-	}
-	out = append(out, byte(n))
-	for i := uint(0); i < n; i++ {
-		out = binary.LittleEndian.AppendUint16(out, t.freq[i])
+	out = binary.LittleEndian.AppendUint32(out, x)
+	for _, word := range slices.Backward(words) {
+		out = binary.LittleEndian.AppendUint16(out, word)
 	}
 	return out
 }
 
-func ransReadTable(p []byte, ntok uint) (ransFreqTable, int) {
-	var t ransFreqTable
-	if len(p) < 1 {
-		return t, 0
-	}
-	n := uint(p[0])
-	if n > ntok || len(p) < int(1+2*n) {
-		return t, 0
-	}
-	var at uint32
-	for i := uint(0); i < n; i++ {
-		t.freq[i] = binary.LittleEndian.Uint16(p[1+2*i:])
-		t.start[i] = uint16(at)
-		at += uint32(t.freq[i])
-		if at > ransScale {
-			return t, 0
-		}
-	}
-	if n > 0 && at != ransScale {
-		return t, 0
-	}
-	t.used = n > 0
-	if !t.used {
-		t.freq[0] = ransScale
-	}
-	return t, int(1 + 2*n)
+// ransEncoder codes the blocks of one channel.
+type ransEncoder struct {
+	g       *Grid
+	data    []byte
+	channel int
+	ch      *Channel
+
+	keys, coded [ransArea]uint64
+	tokens      [ransArea]byte
 }
 
-func ransFillSlots(t *ransFreqTable, slots []uint32, ntok uint) {
-	at := 0
-	for i := uint(0); i < ntok; i++ {
-		f := uint32(t.freq[i])
-		for s := uint32(0); s < f; s++ {
-			slots[at] = uint32(i) | ((f - 1) << 7) | (s << 18)
-			at++
+// code fills coded with one predictor and returns the cost.
+func (e *ransEncoder) code(predictor, w, h int) int {
+	cost := 0
+	var prev []uint64
+	for y := 0; y < h; y++ {
+		row, coded := e.keys[y*w:(y+1)*w], e.coded[y*w:(y+1)*w]
+		codeRow(ransPredictor(predictor, y), coded, row, prev, uint(e.ch.Bits))
+		for _, v := range coded {
+			cost += bits.Len64(v)
+		}
+		prev = row
+	}
+	return cost
+}
+
+// block codes a block with its best predictor, which it returns, and fills the tokens.
+func (e *ransEncoder) block(r Rect) int {
+	w, h := int(r.Width), int(r.Height)
+	for y := 0; y < h; y++ {
+		row := e.keys[y*w : (y+1)*w]
+		e.g.loadRow(e.data, e.channel, r.X, r.Y+uint32(y), row)
+		orderKeys(e.ch.Type, uint(e.ch.Bits), row)
+	}
+	best, cost := predictNone, e.code(predictNone, w, h)
+	for p := predictLeft; p < predictors; p++ {
+		if c := e.code(p, w, h); c < cost {
+			best, cost = p, c
 		}
 	}
+	e.code(best, w, h)
+	for i, v := range e.coded[:w*h] {
+		e.tokens[i], _ = ransToken(v)
+	}
+	return best
+}
+
+// section appends the stream offsets, the tables and the streams of the channel.
+func (e *ransEncoder) section(out []byte) []byte {
+	base := len(out)
+	blocks := ransBlocks(e.g.width) * ransBlocks(e.g.height)
+	var counts [ransContexts][ransTokens]uint64
+	for b := uint64(0); b < blocks; b++ {
+		r := ransBlockRect(e.g, b)
+		e.block(r)
+		w := int(r.Width)
+		for i, token := range e.tokens[:w*int(r.Height)] {
+			counts[ransContext(e.tokens[:], w, i%w, i/w)][token]++
+		}
+	}
+
+	out = append(out, make([]byte, 4*(blocks+1))...)
+	var tables [ransContexts][]uint16
+	for k := range tables {
+		tables[k] = ransNormalize(&counts[k])
+		out = binary.LittleEndian.AppendUint16(out, uint16(len(tables[k])))
+		for _, end := range tables[k] {
+			out = binary.LittleEndian.AppendUint16(out, end)
+		}
+	}
+	var steps []ransStep
+	for b := uint64(0); b < blocks; b++ {
+		r := ransBlockRect(e.g, b)
+		steps = append(steps[:0], ransBits(2, uint64(e.block(r))))
+		w := int(r.Width)
+		var raw rawWriter
+		for i, v := range e.coded[:w*int(r.Height)] {
+			token, n := ransToken(v)
+			steps = append(steps, ransSymbol(tables[ransContext(e.tokens[:], w, i%w, i/w)], token))
+			raw.put(v, n)
+		}
+		binary.LittleEndian.PutUint32(out[uint64(base)+4*b:], uint32(len(out)-base))
+		out = ransFlush(out, steps, &raw)
+	}
+	binary.LittleEndian.PutUint32(out[uint64(base)+4*blocks:], uint32(len(out)-base))
+	return out
+}
+
+// ransWorst bounds the size of the filtered data. A stream holds less than twice
+// the bytes of its samples, plus its state and its tables.
+func ransWorst(g *Grid, coded uint64) uint64 {
+	blocks := ransBlocks(g.width) * ransBlocks(g.height)
+	samples := mulSat(uint64(g.width)*uint64(g.height), coded)
+	fixed := mulSat(coded, addSat(mulSat(blocks, 8), 8192))
+	return addSat(addSat(mulSat(g.size, 2), mulSat(samples, 4)), fixed)
+}
+
+// RansEncode applies the rANS filter to tile data of the grid. False means that
+// the result can pass the 32-bit offsets of the filter.
+func RansEncode(l *Layer, g *Grid, data []byte) ([]byte, bool) {
+	coded := codedChannels(l)
+	if ransWorst(g, uint64(len(coded))) > math.MaxUint32 {
+		return nil, false
+	}
+	out := make([]byte, 4*len(coded))
+	for k, c := range coded {
+		binary.LittleEndian.PutUint32(out[4*k:], uint32(len(out)))
+		e := &ransEncoder{g: g, data: data, channel: c, ch: &l.Channels[c]}
+		out = e.section(out)
+	}
+	return out, true
 }
