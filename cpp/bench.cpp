@@ -1,6 +1,7 @@
 // Measures the predict filter: file size and speed with and without it, for
 // each codec. Usage: bench [size] -- prints a markdown table
 #include "content.hpp"
+#include "gbuffer.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -95,5 +96,21 @@ int main(int argc, char **argv) {
 		std::printf("| %s | %zu | %zu | %.0f | %.0f | %.0f | %.0f |\n", codec.name, alone.bytes / 1024, filtered.bytes / 1024,
 		            mib / alone.write_seconds, mib / filtered.write_seconds, mib / alone.read_seconds, mib / filtered.read_seconds);
 	}
+
+	// The same comparison for the render targets of a ray-cast scene, for zstd and for lz4.
+	uint32_t gw = size * 15 / 8, gh = size * 135 / 128;
+	std::printf("\n| G-buffer target, %u x %u | Raw KiB | zstd alone | predict + zstd | Smaller by | lz4 alone | predict + lz4 |\n|---|---:|---:|---:|---:|---:|---:|\n", gw, gh);
+	size_t t[5] = {0, 0, 0, 0, 0};
+	for (const content::Case &c : gbuffer::cases(gw, gh)) {
+		size_t a = run(c, binpazer::codec::Zstd, Filter::None).bytes, f = run(c, binpazer::codec::Zstd, Filter::Predict).bytes;
+		size_t la = run(c, binpazer::codec::Lz4, Filter::None).bytes, lf = run(c, binpazer::codec::Lz4, Filter::Predict).bytes;
+		std::printf("| %s | %zu | %zu | %zu | %.0f%% | %zu | %zu |\n", c.name, c.data.size() / 1024, a / 1024, f / 1024, 100.0 * (1.0 - double(f) / double(a)), la / 1024, lf / 1024);
+		t[0] += c.data.size();
+		t[1] += a;
+		t[2] += f;
+		t[3] += la;
+		t[4] += lf;
+	}
+	std::printf("| **all** | %zu | %zu | %zu | %.0f%% | %zu | %zu |\n", t[0] / 1024, t[1] / 1024, t[2] / 1024, 100.0 * (1.0 - double(t[2]) / double(t[1])), t[3] / 1024, t[4] / 1024);
 	return 0;
 }

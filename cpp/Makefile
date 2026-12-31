@@ -8,7 +8,7 @@ CORE     := $(BINPAZER)/c/binpazer.c
 CODEC    := $(BINPAZER)/c/binpazer_codec.c
 INCLUDE  := -I$(BINPAZER)/c -I$(BINPAZER)/cpp
 TESTDATA := ../testdata
-HEADERS  := imgpazer.hpp fixture.hpp check.hpp content.hpp
+HEADERS  := imgpazer.hpp fixture.hpp check.hpp content.hpp gbuffer.hpp
 # Only the codec test links these. test_core proves that the library needs the core alone.
 CODEC_LIBS ?= -lz -lzstd -llz4
 

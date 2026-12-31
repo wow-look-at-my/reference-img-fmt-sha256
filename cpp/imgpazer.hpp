@@ -124,7 +124,7 @@ private:
 enum class Filter : uint32_t {
 	None    = 0,
 	Predict = 1,
-	// For a writer: Predict when the tiles get a codec, None when they do not. A file never holds this value.
+	// For a writer: with a codec, each tile takes the smaller of its two encodings. A file never holds this value.
 	Auto = 0xFFFFFFFF,
 };
 
@@ -138,6 +138,7 @@ struct Layer {
 	uint32_t               tile_width = 0;
 	uint32_t               tile_height = 0;
 	bool                   planar = false;
+	// The policy of a writer for the tiles of the layer. A file holds the filter of each tile, not this.
 	Filter                 filter = Filter::Auto;
 	std::vector<Channel>   channels;
 	std::vector<Attribute> attributes;
@@ -480,8 +481,8 @@ inline uint64_t predict_size(const Layer &layer, uint32_t width, uint32_t height
 }
 
 // The length of the logical payload of a tile block of the layer.
-inline uint64_t stored_size(const Layer &layer, const Grid &grid) {
-	return layer.filter == Filter::Predict ? predict_size(layer, grid.width(), grid.height()) : grid.size();
+inline uint64_t stored_size(const Layer &layer, const Grid &grid, Filter filter) {
+	return filter == Filter::Predict ? predict_size(layer, grid.width(), grid.height()) : grid.size();
 }
 
 // The row functions below are templates on W, the narrowest unsigned type that holds a sample of the channel.
@@ -578,6 +579,7 @@ template <class W> inline void unpack_top(const uint8_t *src, uint32_t w, unsign
 template <class W>
 inline void predict_channel(const Grid &grid, const uint8_t *data, size_t ci, const Channel &ch, uint8_t *out) {
 	uint32_t       w = grid.width(), h = grid.height();
+	if (w == 0) return;
 	uint64_t       pixels = uint64_t(w) * h;
 	unsigned       n = ch.bits, full = n / 8, rem = n % 8;
 	uint8_t       *planes = out + h, *top = planes + full * pixels;
@@ -618,6 +620,7 @@ inline void predict_channel(const Grid &grid, const uint8_t *data, size_t ci, co
 template <class W>
 inline bool unpredict_channel(const Grid &grid, const uint8_t *in, size_t ci, const Channel &ch, uint8_t *out) {
 	uint32_t       w = grid.width(), h = grid.height();
+	if (w == 0) return true;
 	uint64_t       pixels = uint64_t(w) * h;
 	unsigned       n = ch.bits, full = n / 8, rem = n % 8;
 	const uint8_t *planes = in + h, *top = planes + full * pixels;
@@ -1087,7 +1090,6 @@ inline std::optional<std::vector<uint8_t>> build_directory(const Image          
 		put_u32(b, rec + 40, uint32_t(tiles_at[i]));
 		put_u32(b, rec + 44, uint32_t(l.attributes.size()));
 		put_u32(b, rec + 48, l.attributes.empty() ? 0 : uint32_t(lattrs_at[i]));
-		put_u32(b, rec + 52, l.filter == Filter::Predict ? 1 : 0);
 		for (size_t c = 0; c < l.channels.size(); ++c) {
 			const Channel &ch = l.channels[c];
 			size_t         cr = size_t(chans_at[i]) + c * kChannelRecordSize;
@@ -1201,8 +1203,6 @@ public:
 			l.tile_width = get_u32(r + 24);
 			l.tile_height = get_u32(r + 28);
 			if (l.tile_width == 0 || l.tile_height == 0) return fail(Status::Format, "layer: a tile size is 0");
-			if (get_u32(r + 52) > uint32_t(Filter::Predict)) return fail(Status::Format, "layer: the filter is not known");
-			l.filter = Filter(get_u32(r + 52));
 			uint64_t nc = get_u32(r + 32), chans_at = get_u32(r + 36), tiles_at = get_u32(r + 40);
 			if (nc == 0 || nc > kMaxChannels) return fail(Status::Format, "layer: the channel count is out of range");
 			if (!region(chans_at, nc, crs, 4, "channels")) return false;
@@ -1232,7 +1232,8 @@ public:
 			tiles[size_t(i)].resize(size_t(count));
 			for (uint64_t t = 0; t < count; ++t) {
 				uint64_t off = get_u64(p_ + tiles_at + t * 8);
-				if (off % 8 != 0) return fail(Status::Format, "tile table: an entry is not a multiple of 8");
+				if ((off & 7) > uint64_t(Filter::Predict) || (off != 0 && (off & ~uint64_t(7)) == 0))
+					return fail(Status::Format, "tile table: an entry has an unknown filter or no offset");
 				tiles[size_t(i)][size_t(t)] = off;
 			}
 		}
@@ -1316,7 +1317,7 @@ public:
 		for (Layer &l : image_.layers) {
 			l.tile_width = imgpazer::tile_width(l);
 			l.tile_height = imgpazer::tile_height(l);
-			if (l.filter == Filter::Auto) l.filter = opt_.codec != 0 ? Filter::Predict : Filter::None;
+
 		}
 		std::string err = check_image(image_);
 		if (!err.empty()) {
@@ -1349,7 +1350,11 @@ public:
 	const Image &image() const { return image_; }
 	uint64_t tile_offset(size_t layer, uint32_t tx, uint32_t ty) const {
 		const Layer &l = image_.layers[layer];
-		return tiles_[layer][size_t(ty) * tiles_x(l) + tx];
+		return tiles_[layer][size_t(ty) * tiles_x(l) + tx] & ~uint64_t(7);
+	}
+	// The filter of a tile that is written.
+	Filter tile_filter(size_t layer, uint32_t tx, uint32_t ty) const {
+		return Filter(tiles_[layer][size_t(ty) * tiles_x(image_.layers[layer]) + tx] & 7);
 	}
 
 	// Writes one tile. `data` is the packed tile data of SPEC.md and `len` is its exact size.
@@ -1361,26 +1366,37 @@ public:
 		Rect r = tile_rect(image_.layers[layer], tx, ty);
 		Grid g(image_.layers[layer], r.width, r.height);
 		if (len != g.size()) return misuse("the tile data has the wrong size");
+		Filter               policy = image_.layers[layer].filter;
+		bool                 with_plain = policy != Filter::Predict;
+		bool                 with_predict = policy == Filter::Predict || (policy == Filter::Auto && opt_.codec != 0);
 		std::vector<uint8_t> filtered;
-		if (image_.layers[layer].filter == Filter::Predict) {
-			filtered = predict_encode(image_.layers[layer], g, static_cast<const uint8_t *>(data));
-			data = filtered.data();
-			len = filtered.size();
-		}
+		if (with_predict) filtered = predict_encode(image_.layers[layer], g, static_cast<const uint8_t *>(data));
+		bool     real_codec = opt_.codec != 0 && opt_.codec != binpazer::codec::Stored;
 		uint64_t at = w_->offset();
 		uint16_t flags = binpazer::flag::Critical | (opt_.crc ? binpazer::flag::HasCrc : 0);
-		if (opt_.codec == 0) {
-			w_->block(kTileTypeId, flags, data, len);
-		} else if (opt_.codec == binpazer::codec::Stored) {
-			w_->compressed_block(kTileTypeId, flags, opt_.codec, data, len, len);
-		} else {
+		std::optional<std::vector<uint8_t>> enc_plain, enc_predict;
+		if (real_codec) {
 			if (!opt_.codecs.compress) return fail(Status::Codec, "the writer has no codec hooks");
-			auto enc = opt_.codecs.compress(opt_.codec, data, len);
-			if (!enc) return fail(Status::Codec, "codec " + std::to_string(opt_.codec) + " did not encode the tile");
-			w_->compressed_block(kTileTypeId, flags, opt_.codec, enc->data(), enc->size(), len);
+			if (with_plain) enc_plain = opt_.codecs.compress(opt_.codec, data, len);
+			if (with_predict) enc_predict = opt_.codecs.compress(opt_.codec, filtered.data(), filtered.size());
+			if ((with_plain && !enc_plain) || (with_predict && !enc_predict))
+				return fail(Status::Codec, "codec " + std::to_string(opt_.codec) + " did not encode the tile");
+		}
+		uint64_t plain_cost = real_codec && with_plain ? enc_plain->size() : len;
+		uint64_t predict_cost = real_codec && with_predict ? enc_predict->size() : filtered.size();
+		bool     predict = with_predict && (!with_plain || predict_cost < plain_cost);
+		const void *body = predict ? filtered.data() : data;
+		uint64_t    body_len = predict ? filtered.size() : len;
+		if (opt_.codec == 0) {
+			w_->block(kTileTypeId, flags, body, body_len);
+		} else if (!real_codec) {
+			w_->compressed_block(kTileTypeId, flags, opt_.codec, body, body_len, body_len);
+		} else {
+			const std::vector<uint8_t> &enc = predict ? *enc_predict : *enc_plain;
+			w_->compressed_block(kTileTypeId, flags, opt_.codec, enc.data(), enc.size(), body_len);
 		}
 		if (check_container() != Status::Ok) return status_;
-		*entry = at;
+		*entry = at | (predict ? uint64_t(Filter::Predict) : 0);
 		return Status::Ok;
 	}
 
@@ -1395,8 +1411,9 @@ public:
 		if (*from == 0) return misuse("the source tile is not written");
 		Rect a = tile_rect(image_.layers[layer], tx, ty), b = tile_rect(image_.layers[from_layer], from_tx, from_ty);
 		const Layer &to = image_.layers[layer], &src = image_.layers[from_layer];
-		if (to.filter != src.filter || Grid(to, a.width, a.height).size() != Grid(src, b.width, b.height).size() ||
-		    stored_size(to, Grid(to, a.width, a.height)) != stored_size(src, Grid(src, b.width, b.height)))
+		Filter       used = Filter(*from & 7);
+		if (Grid(to, a.width, a.height).size() != Grid(src, b.width, b.height).size() ||
+		    stored_size(to, Grid(to, a.width, a.height), used) != stored_size(src, Grid(src, b.width, b.height), used))
 			return misuse("the two tiles have different data sizes");
 		*entry = *from;
 		return Status::Ok;
@@ -1528,7 +1545,11 @@ public:
 	// The file offset of the Image Directory payload: what a shader needs to read the file.
 	uint64_t directory_offset() const { return directory_offset_; }
 	uint64_t tile_offset(size_t layer, uint32_t tx, uint32_t ty) const {
-		return tiles_[layer][size_t(ty) * tiles_x(image_.layers[layer]) + tx];
+		return tiles_[layer][size_t(ty) * tiles_x(image_.layers[layer]) + tx] & ~uint64_t(7);
+	}
+	// The filter of a tile that is present.
+	Filter tile_filter(size_t layer, uint32_t tx, uint32_t ty) const {
+		return Filter(tiles_[layer][size_t(ty) * tiles_x(image_.layers[layer]) + tx] & 7);
 	}
 
 	// Reads the data of one tile. An absent tile gives its fill.
@@ -1539,16 +1560,19 @@ public:
 		const Layer &l = image_.layers[layer];
 		Rect         r = tile_rect(l, tx, ty);
 		Grid         g(l, r.width, r.height);
-		if (g.size() > opt_.max_alloc || stored_size(l, g) > opt_.max_alloc)
+		Filter   used = tile_filter(layer, tx, ty);
+		// The predict filter holds three rows of words while it runs.
+		uint64_t rows = used == Filter::Predict ? uint64_t(r.width) * 24 : 0;
+		if (g.size() > opt_.max_alloc || stored_size(l, g, used) > opt_.max_alloc || rows > opt_.max_alloc)
 			return note(Status::Limit, "the tile is larger than max_alloc");
 		uint64_t at = tile_offset(layer, tx, ty);
 		if (at == 0) {
 			out = fill_data(l, g);
 			return Status::Ok;
 		}
-		if (l.filter != Filter::Predict) return read_block(at, g.size(), out);
+		if (used != Filter::Predict) return read_block(at, g.size(), out);
 		std::vector<uint8_t> filtered;
-		Status               s = read_block(at, stored_size(l, g), filtered);
+		Status               s = read_block(at, stored_size(l, g, used), filtered);
 		if (s != Status::Ok) return s;
 		out.assign(size_t(g.size()), 0);
 		if (!predict_decode(l, g, filtered.data(), filtered.size(), out.data()))
@@ -1710,7 +1734,7 @@ private:
 		if (opt_.input_size != 0) {
 			for (const auto &table : tiles_)
 				for (uint64_t at : table)
-					if (at != 0 && (at > opt_.input_size || opt_.input_size - at < 8)) {
+					if (at != 0 && ((at & ~uint64_t(7)) > opt_.input_size || opt_.input_size - (at & ~uint64_t(7)) < 8)) {
 						fatal(Status::Format, "a tile table entry is outside the input");
 						return;
 					}
@@ -1740,6 +1764,11 @@ private:
 		if (binpazer_compression_parse(stored.data(), stored.size(), &c) != BINPAZER_OK)
 			return note(Status::Format, "a tile block has a bad Compression Envelope");
 		if (c.uncompressed_length != size) return note(Status::Format, "a tile decodes to the wrong length");
+		// A tile of pad channels alone filters to no bytes, and a codec has nothing to decode.
+		if (size == 0) {
+			out.clear();
+			return Status::Ok;
+		}
 		const uint8_t *body = stored.data() + c.header_size;
 		if (c.codec_id == binpazer::codec::Stored) {
 			if (c.stored_length != size) return note(Status::Format, "a stored tile has the wrong length");

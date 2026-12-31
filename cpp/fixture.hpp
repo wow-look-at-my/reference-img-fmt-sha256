@@ -115,7 +115,14 @@ inline imgpazer::Image sample_image() {
 	alias.x = 0;
 	alias.y = 0;
 
-	img.layers = {color, depth, mask, packed, hdr, wide, empty, alias};
+	// Most of each pixel is unused, so the predict filter gives the smaller tile with any codec.
+	Layer padded;
+	padded.name = "padded";
+	padded.width = 6;
+	padded.height = 4;
+	padded.channels = {{"v", T::UInt, 12, false, 0}, {"", T::Pad, 20, false, 0}};
+
+	img.layers = {color, depth, mask, packed, hdr, wide, empty, alias, padded};
 	return img;
 }
 
