@@ -90,6 +90,9 @@ Rules for every directory offset:
 - It is a multiple of 4. An offset of a tile table, or of a value with a 64-bit type, is a multiple of 8.
 - The region that it names lies inside the payload.
 - When the count of a record array is 0, the reader ignores the offset. A writer sets it to 0.
+- No two regions overlap. Each byte of the payload belongs to at most one record array, table, name or value.
+
+The last rule bounds the work of a reader. The sizes of all regions add up to the payload length at most, so a small directory cannot describe a large one.
 
 ### Header
 
@@ -147,7 +150,7 @@ The rectangle of a layer is free. It can lie inside the canvas, cross its edge, 
 
 Layer names are unique in a file. A `.` in a name is a plain character. Writers use it by convention to group layers, for example `light.diffuse`.
 
-A layer that is not tiled sets `tile_width` to `width` and `tile_height` to `height`. Its whole rectangle is then one tile.
+A layer that is not tiled uses its own width and height as the tile size. Its whole rectangle is then one tile. A tile size is never 0, also when the layer dimension is 0.
 
 ### Channel record
 
@@ -329,10 +332,10 @@ Directory payload:
 2. the Layer records, in layer order
 3. the file Attribute records
 4. for each layer: its Channel records, then its Attribute records
-5. for each layer: its tile table, after padding to a multiple of 8
+5. for each layer that has tiles: its tile table
 6. the names and the values, in this order: the name then the value of each file attribute, then for each layer its name, the names of its channels, and the name then the value of each of its attributes
 
-Each name and each value starts on a multiple of 4. A value of a 64-bit type starts on a multiple of 8. An empty name takes no bytes and has the offset 0. An empty value has the offset 0. All padding is `0x00`.
+Each record array and each tile table starts on a multiple of 8. Each name and each value starts on a multiple of 4, and a value of a 64-bit type on a multiple of 8. An empty array, an empty name and an empty value take no bytes and have the offset 0. All padding is `0x00`. The payload ends at the last byte of the last item.
 
 ## Validation
 
@@ -340,7 +343,7 @@ Each name and each value starts on a multiple of 4. A value of a 64-bit type sta
 - The Block Type Table lists both image GUIDs.
 - Exactly one Image Directory block exists. It is at the top level, and it is not `compressed` and not in `large_mode`.
 - `version_major` is `1`. Each record size is at least the size in this document and is a multiple of 8.
-- Each directory offset obeys the rules of [Image Directory](#image-directory).
+- Each directory offset obeys the rules of [Image Directory](#image-directory), and no two regions overlap.
 - Each name is a whole binpazer `string` inside the payload, and it is valid UTF-8.
 - Layer names are unique. Channel names are unique in their layer, apart from `pad` channels. Attribute names are unique in their owner.
 - `tile_width` and `tile_height` are at least 1. `channel_count` is from 1 to 65535.
@@ -389,7 +392,7 @@ Row 0 packs to `0b1101` because pixel 0 is bit 0. The writer is `imgpazer` with 
 | 208 | 8 | tile block header | `type_id` = 2, `flags` = `critical`, `length` = 2 |
 | 216 | 2 | tile data | `0D 02` |
 | 218 | 6 | padding | zero, to offset 224 |
-| 224 | 8 | directory block header | `type_id` = 1, `flags` = `critical`, `length` = 149 |
+| 224 | 8 | directory block header | `type_id` = 1, `flags` = `critical`, `length` = 146 |
 | 232 | 40 | directory header | 4 by 2 canvas, one layer at directory offset 40 |
 | 272 | 56 | Layer record | name at 128, one channel at 96, tile table at 120 |
 | 328 | 24 | Channel record | name at 140, `uint`, 1 bit |
@@ -397,7 +400,11 @@ Row 0 packs to `0b1101` because pixel 0 is bit 0. The writer is `imgpazer` with 
 | 360 | 9 | name `mask` | `04 00 00 00` + `mask` + `00` |
 | 369 | 3 | padding | zero, to directory offset 140 |
 | 372 | 6 | name `m` | `01 00 00 00` + `m` + `00` |
-| 378 | 3 | padding | zero, to offset 384 |
-| 384 | 40 | Block Index block | three entries |
-| 424 | 16 | footer | `index_block_offset` = 384, then `rezapnib` |
-| 440 | -- | end | `= file_length` |
+| 378 | 6 | padding | zero, to offset 384 |
+| 384 | 48 | Block Index block | one entry for the tile block, one for the directory block |
+| 432 | 16 | footer | `index_block_offset` = 384, then `rezapnib` |
+| 448 | -- | end | `= file_length` |
+
+The tile block header is `02 00 01 00 02 00 00 00`, and the directory block header is `01 00 01 00 92 00 00 00`.
+
+The file is `testdata/example.imgpazer` in this repository.
