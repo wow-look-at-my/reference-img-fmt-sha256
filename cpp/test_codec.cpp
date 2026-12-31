@@ -1,10 +1,12 @@
 // Tests of compressed tiles. This binary links binpazer_codec.c and its libraries.
 #include "check.hpp"
+#include "content.hpp"
 #include "fixture.hpp"
 
 using namespace imgpazer;
 
-int main() {
+int main(int argc, char **argv) {
+	std::string dir = argc > 1 ? argv[1] : "../testdata";
 	Image          want = fixture::sample_image();
 	const uint16_t codecs[] = {binpazer::codec::Stored, binpazer::codec::Deflate, binpazer::codec::Zstd,
 	                           binpazer::codec::Lz4};
@@ -26,6 +28,56 @@ int main() {
 		std::vector<uint8_t> data;
 		Status               s = bare.read_layer(0, data);
 		CHECK(s == (codec == binpazer::codec::Stored ? Status::Ok : Status::Codec));
+	}
+
+	// The files that the Go library wrote with each codec decode here. A file that is absent fails.
+	for (const char *name : {"go-deflate", "go-zstd", "go-lz4"}) {
+		std::vector<uint8_t> file = read_file(dir + "/" + name + ".imgpazer");
+		CHECK(!file.empty());
+		ReaderOptions opt;
+		opt.codecs = binpazer_codecs();
+		Reader r(file.data(), file.size(), opt);
+		CHECK(r.ok());
+		if (!r.ok()) continue;
+		CHECK_EQ(r.image().layers.size(), want.layers.size());
+		for (size_t li = 0; li < want.layers.size() && li < r.image().layers.size(); ++li) {
+			std::vector<uint8_t> data;
+			CHECK(r.read_layer(li, data) == Status::Ok);
+			CHECK(data == fixture::layer_data(want, li));
+		}
+	}
+
+	// The predict filter must earn its place: with it, zstd gives a smaller file
+	// than zstd alone.
+	{
+		size_t alone = 0, predicted = 0;
+		for (const content::Case &c : content::cases(256)) {
+			size_t size[2] = {0, 0};
+			for (int with = 0; with < 2; ++with) {
+				Image one;
+				one.width = c.layer.width;
+				one.height = c.layer.height;
+				one.layers = {c.layer};
+				one.layers[0].filter = with ? Filter::Predict : Filter::None;
+				MemoryFile    out;
+				WriterOptions wo;
+				wo.codec = binpazer::codec::Zstd;
+				wo.codecs = binpazer_codecs();
+				Writer cw(out.writer(), one, wo, out.seeker());
+				CHECK(cw.write_layer(0, c.data.data(), c.data.size()) == Status::Ok);
+				CHECK(cw.finish() == Status::Ok);
+				ReaderOptions ro;
+				ro.codecs = binpazer_codecs();
+				Reader               cr(out.bytes.data(), out.bytes.size(), ro);
+				std::vector<uint8_t> back;
+				CHECK(cr.read_layer(0, back) == Status::Ok);
+				CHECK(back == c.data);
+				size[with] = out.bytes.size();
+			}
+			alone += size[0];
+			predicted += size[1];
+		}
+		CHECK(predicted * 10 < alone * 7);
 	}
 
 	// A layer of one value compresses to less than its plain size.

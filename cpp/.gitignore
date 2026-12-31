@@ -3,4 +3,5 @@ test_codec
 test_core_san
 test_codec_san
 gen
+bench_predict
 *.o

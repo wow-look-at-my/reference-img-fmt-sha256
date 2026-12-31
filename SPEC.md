@@ -316,11 +316,11 @@ full = floor(n / 8)
 rem  = n mod 8
 
 section:
-    u8        predictor             0 none, 1 left, 2 up, 3 gradient
+    u8 predictor[h]                 one for each row: 0 none, 1 left, 2 up, 3 gradient
     plane 0 .. plane full-1         w * h bytes each
     top plane, when rem != 0        h rows of ceil(w * rem / 8) bytes
 
-section_size  = 1 + full * w * h + (rem != 0 ? h * ceil(w * rem / 8) : 0)
+section_size  = h + full * w * h + (rem != 0 ? h * ceil(w * rem / 8) : 0)
 filtered_size = sum of section_size over the channels that are not pad
 ```
 
@@ -370,9 +370,9 @@ s >= 0      coded = 2 * s
 s <  0      coded = -2 * s - 1
 ```
 
-A reader inverts the four steps for each pixel, row after row. A reader refuses a section whose predictor is not in the list.
+A reader inverts the four steps for each pixel, row after row. A reader refuses a section that holds a predictor outside the list.
 
-Each section selects its own predictor. Every selection decodes to the same samples, so the choice is the business of the writer.
+Each row of each section selects its own predictor, so the filter follows the content as it changes down the tile. Every selection decodes to the same samples, so the choice is the business of the writer.
 
 ### Size
 
@@ -424,7 +424,7 @@ Each record array and each tile table starts on a multiple of 8. Each name and e
 
 Predict filter:
 
-Each section takes the predictor with the lowest cost, and the lowest number among equal costs. The cost of a predictor is the sum, over the pixels of the tile, of the bit length of the coded sample.
+Each row takes the predictor with the lowest cost, and the lowest number among equal costs. The cost of a predictor is the sum, over the pixels of the row, of the bit length of the coded sample.
 
 ```
 bit_length(0) = 0
@@ -446,7 +446,7 @@ bit_length(v) = 1 + floor(log2(v))    for v > 0
 - Each tile table entry is 0, or it is the offset of a top-level Image Tile block that is not in `large_mode`.
 - The `filter` of each layer is a value from the Layer record table.
 - The logical payload length of each tile block equals the [size](#size) that every entry that names it implies.
-- In a layer with the predict filter, the predictor of each section is in the list.
+- In a layer with the predict filter, each predictor of each section is in the list.
 - Reserved fields and reserved flag bits are 0.
 - Padding bits and the bits of `pad` channels are 0.
 
