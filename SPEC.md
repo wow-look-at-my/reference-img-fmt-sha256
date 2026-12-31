@@ -140,7 +140,7 @@ A name is a binpazer `string`: a `u32` byte length, the UTF-8 bytes, and a `0x00
 | 40 | 4 | `tiles_offset` | u32 | directory offset of the [tile table](#tile-table) |
 | 44 | 4 | `attribute_count` | u32 | number of layer Attribute records |
 | 48 | 4 | `attributes_offset` | u32 | directory offset of the first layer Attribute record |
-| 52 | 4 | `filter` | u32 | [tile filter](#tile-filters) of the layer: `0` none, `1` predict |
+| 52 | 4 | `reserved` | u32 | must be 0 |
 
 | Flag bit | Name | Meaning |
 |---|---|---|
@@ -235,9 +235,16 @@ The tile table is an array of `tiles_x * tiles_y` entries of type `u64`. The ent
 | Entry | Meaning |
 |---|---|
 | 0 | The tile is absent. Each sample in it is the `fill` of its channel. |
-| other | The absolute file offset of the 8-byte header of an [Image Tile](#image-tile) block. It is a multiple of 8. |
+| other | Bits 3 to 63 are the absolute file offset of the 8-byte header of an [Image Tile](#image-tile) block, with bits 0 to 2 of that offset as 0. A block starts on a multiple of 8, so the offset loses nothing. Bits 0 to 2 are the [filter](#tile-filters) of the tile: `0` none, `1` predict. |
 
-More than one entry can name the same block, in one layer or across layers. Each entry that names a block needs the data size that the block holds.
+More than one entry can name the same block, in one layer or across layers. Each entry that names a block needs the data size that the block holds, with the filter of that entry.
+
+```
+offset = entry with bits 0 to 2 cleared
+filter = entry mod 8
+```
+
+An entry with a filter and an offset of 0 is not legal.
 
 ## Image Tile
 
@@ -300,7 +307,7 @@ write:  tile data  ->  filter  ->  codec of the envelope  ->  block payload
 read:   block payload  ->  codec of the envelope  ->  inverse filter  ->  tile data
 ```
 
-The `filter` field of the Layer record selects the filter of every tile of the layer. A layer with filter `0` stores the tile data as it is. A reader that finds a filter it does not know refuses the layer.
+Each tile selects its own filter. Bits 0 to 2 of its [tile table](#tile-table) entry hold the choice, so a writer can filter the tiles that gain from it and leave the others alone. A tile with filter `0` stores the tile data as it is. A reader that finds a filter it does not know refuses the file.
 
 The filter and the codec are independent choices. A filtered tile without an envelope is legal, and so is an envelope around tile data with no filter.
 
@@ -376,7 +383,7 @@ Each row of each section selects its own predictor, so the filter follows the co
 
 ### Size
 
-The logical payload length of a tile block is fixed by the layer and the size of the tile. It equals `data_size` when the layer has no filter, and `filtered_size` when the layer has the predict filter. This holds for every tile table entry that names the block. `data_size` and `filtered_size` are less than `2^32`.
+The logical payload length of a tile block is fixed by the layer, the size of the tile and the filter of the tile. It equals `data_size` when the tile has no filter, and `filtered_size` when the tile has the predict filter. This holds for every tile table entry that names the block. `data_size` and `filtered_size` are less than `2^32`.
 
 ## Reader algorithm
 
@@ -384,7 +391,7 @@ The logical payload length of a tile block is fixed by the layer and the size of
 2. Find the Image Directory block. Use the Block Index when the file has one. Walk the top-level blocks when it does not.
 3. Check `version_major`, then the three record sizes.
 4. Read the Layer records, the Channel records, the Attribute records and the names. Check each offset and each count against the payload length before any allocation.
-5. To read a tile, take its entry from the tile table. An entry of 0 gives the fill. For any other entry, read the block at that offset, check that its type is Image Tile, decode the envelope when the block is `compressed`, and check the length against the [size](#size) that the layer implies. Then invert the filter of the layer.
+5. To read a tile, take its entry from the tile table. An entry of 0 gives the fill. For any other entry, split it into the offset and the filter. Read the block at that offset, check that its type is Image Tile, decode the envelope when the block is `compressed`, and check the length against the [size](#size) that the layer and the filter imply. Then invert the filter.
 6. Find each sample with the formula of the packing of the layer.
 
 A reader MUST ignore reserved fields and unknown flag bits.
@@ -397,8 +404,8 @@ A reader MUST ignore reserved fields and unknown flag bits.
 - Write the Block Index and the footer, so a reader finds the directory with one seek.
 - Set padding bits, `pad` channels and reserved fields to 0.
 - Leave the directory uncompressed. A program can then map it and a shader can read it.
-- Use the predict filter on a layer whose tiles get a codec. A codec alone finds less.
-- Leave a layer without a filter and its tiles without an envelope when a GPU must read them or write them.
+- With a codec, encode each tile with the predict filter and without it, and keep the smaller block. The filter gains a lot on most image data and loses a little on some, and a writer cannot know which before it tries.
+- Leave a tile without a filter and without an envelope when a GPU must read it or write it.
 
 ### Canonical layout
 
@@ -422,6 +429,8 @@ Directory payload:
 
 Each record array and each tile table starts on a multiple of 8. Each name and each value starts on a multiple of 4, and a value of a 64-bit type on a multiple of 8. An empty array, an empty name and an empty value take no bytes and have the offset 0. All padding is `0x00`. The payload ends at the last byte of the last item.
 
+Tile filter: a layer has a policy. With `none`, no tile has a filter. With `predict`, each tile has the predict filter. With the automatic policy, a writer that has no codec uses no filter. A writer that has a codec encodes each tile both ways and keeps the smaller block, and no filter wins when the two blocks have the same size. With the `stored` codec the block sizes are `data_size` and `filtered_size`.
+
 Predict filter:
 
 Each row takes the predictor with the lowest cost, and the lowest number among equal costs. The cost of a predictor is the sum, over the pixels of the row, of the bit length of the coded sample.
@@ -444,9 +453,9 @@ bit_length(v) = 1 + floor(log2(v))    for v > 0
 - Each channel has a type and a width from [Sample types](#sample-types). Its `fill` has no bit above its width. The `fill` of a `pad` channel is 0.
 - A value of a 64-bit attribute type has a length that is a multiple of 8.
 - Each tile table entry is 0, or it is the offset of a top-level Image Tile block that is not in `large_mode`.
-- The `filter` of each layer is a value from the Layer record table.
+- The filter bits of each tile table entry hold a value from the tile table section.
 - The logical payload length of each tile block equals the [size](#size) that every entry that names it implies.
-- In a layer with the predict filter, each predictor of each section is in the list.
+- In a tile with the predict filter, each predictor of each section is in the list.
 - Reserved fields and reserved flag bits are 0.
 - Padding bits and the bits of `pad` channels are 0.
 

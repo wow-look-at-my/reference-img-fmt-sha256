@@ -30,7 +30,7 @@ bool same_image(const Image &a, const Image &b) {
 	for (size_t i = 0; i < a.layers.size(); ++i) {
 		const Layer &x = a.layers[i], &y = b.layers[i];
 		if (x.name != y.name || x.x != y.x || x.y != y.y || x.width != y.width || x.height != y.height) return false;
-		if (tile_width(x) != tile_width(y) || tile_height(x) != tile_height(y) || x.planar != y.planar || x.filter != y.filter)
+		if (tile_width(x) != tile_width(y) || tile_height(x) != tile_height(y) || x.planar != y.planar)
 			return false;
 		if (x.channels.size() != y.channels.size() || !same_attrs(x.attributes, y.attributes)) return false;
 		for (size_t c = 0; c < x.channels.size(); ++c) {
@@ -377,6 +377,10 @@ void check_sample(const std::vector<uint8_t> &file, Filter filter, const ReaderO
 		for (uint32_t tx = 0; tx < tiles_x(hdr); ++tx)
 			CHECK_EQ(r.tile_offset(fixture::kHdrLayer, tx, ty) == 0, ((tx + ty) & 1) == 1);
 	CHECK_EQ(r.tile_offset(fixture::kAliasLayer, 0, 0), r.tile_offset(fixture::kMaskLayer, 0, 0));
+	for (size_t li = 0; li < want.layers.size(); ++li)
+		for (uint32_t ty = 0; ty < tiles_y(want.layers[li]); ++ty)
+			for (uint32_t tx = 0; tx < tiles_x(want.layers[li]); ++tx)
+				if (filter != Filter::Auto && r.tile_offset(li, tx, ty) != 0) CHECK(r.tile_filter(li, tx, ty) == filter);
 	CHECK(r.tile_offset(fixture::kMaskLayer, 0, 0) != 0);
 	CHECK(r.image().attributes[0].as_string() == "imgpazer sample");
 	CHECK(r.image().attributes[1].as_f64() == std::vector<double>{2.2});
@@ -397,6 +401,10 @@ void test_sample(const std::string &dir) {
 	CHECK(stored == read_file(dir + "/sample-stored.imgpazer"));
 	CHECK(predicted == read_file(dir + "/sample-predict.imgpazer"));
 	CHECK(predicted != stored);
+	std::vector<uint8_t> automatic = fixture::write_sample(binpazer::codec::Stored, Filter::Auto);
+	CHECK(automatic == read_file(dir + "/sample-auto.imgpazer"));
+	CHECK(automatic != stored && automatic != predicted);
+	check_sample(automatic, Filter::Auto);
 	check_sample(plain, Filter::None);
 	check_sample(stored, Filter::None);
 	check_sample(predicted, Filter::Predict);
@@ -423,11 +431,14 @@ void test_sample(const std::string &dir) {
 	Image      img = fixture::sample_image();
 	MemoryFile stream;
 	Writer     w(stream.writer(), img);
-	for (size_t li = 0; li + 1 < img.layers.size(); ++li) {
+	for (size_t li = 0; li < img.layers.size(); ++li) {
+		if (li == fixture::kAliasLayer) {
+			CHECK(w.share_tile(fixture::kAliasLayer, 0, 0, fixture::kMaskLayer, 0, 0) == Status::Ok);
+			continue;
+		}
 		std::vector<uint8_t> d = fixture::layer_data(img, li);
 		CHECK(w.write_layer(li, d.data(), d.size(), li == fixture::kHdrLayer) == Status::Ok);
 	}
-	CHECK(w.share_tile(fixture::kAliasLayer, 0, 0, fixture::kMaskLayer, 0, 0) == Status::Ok);
 	CHECK(w.finish() == Status::Ok);
 	CHECK_EQ(stream.bytes.size(), plain.size());
 	check_sample(stream.bytes, Filter::None);
@@ -729,7 +740,7 @@ void test_reader_errors() {
 	CHECK(open_status(patched([&](auto &d) { u32at(d, layer + 32, 60000); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { u32at(d, layer + 40, 4); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { u32at(d, layer + 16, 0xFFFFFFFF); })) == Status::Format);
-	CHECK(open_status(patched([&](auto &d) { u32at(d, layer + 52, 2); })) == Status::Format);
+	CHECK(open_status(patched([&](auto &d) { u32at(d, layer + 52, 2); })) == Status::Ok);
 	CHECK(open_status(patched([&](auto &d) { u32at(d, layer + 52, 1); })) == Status::Ok);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u16(d, chan + 4, 7); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u16(d, chan + 6, 0); })) == Status::Format);
@@ -785,6 +796,9 @@ void test_reader_errors() {
         return first;
 	};
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 12); })) == Status::Format);
+	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 1); })) == Status::Format);
+	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 2); })) == Status::Format);
+	CHECK(tile_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 1); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 1 << 20); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, uint64_t(1) << 60); })) == Status::Format);
 	// The entry names the directory block and not a tile block.
@@ -1061,11 +1075,11 @@ void test_predict() {
 	opt.codec = binpazer::codec::Stored;
 	Writer               w(f.writer(), img, opt, f.seeker());
 	std::vector<uint8_t> data(size_t(Grid(l, 4, 3).size()), 0xFF);
-	CHECK(w.image().layers[0].filter == Filter::Predict);
 	CHECK(w.write_layer(0, data.data(), data.size()) == Status::Ok);
 	CHECK(w.finish() == Status::Ok);
 	{
 		Reader               r(f.bytes.data(), f.bytes.size());
+		CHECK(r.tile_filter(0, 0, 0) == Filter::Predict);
 		std::vector<uint8_t> got;
 		CHECK(r.read_layer(0, got) == Status::Ok);
 		for (size_t i = 0; i < got.size(); i += 2) CHECK(got[i] == 0xFF && got[i + 1] == 0x0F);
@@ -1082,12 +1096,12 @@ void test_predict() {
 	two.layers[1].filter = Filter::Predict;
 	MemoryFile g2;
 	Writer     w2(g2.writer(), two, {}, g2.seeker());
-	CHECK(w2.image().layers[0].filter == Filter::None);
-	CHECK(w2.image().layers[1].filter == Filter::Predict);
 	CHECK(w2.write_layer(0, data.data(), data.size()) == Status::Ok);
 	CHECK(w2.write_layer(1, data.data(), data.size()) == Status::Ok);
 	CHECK(w2.share_tile(1, 0, 0, 0, 0, 0) == Status::Invalid);
 	CHECK(w2.finish() == Status::Ok);
+	CHECK(w2.tile_filter(0, 0, 0) == Filter::None);
+	CHECK(w2.tile_filter(1, 0, 0) == Filter::Predict);
 	Reader               r2(g2.bytes.data(), g2.bytes.size());
 	std::vector<uint8_t> plain, filtered;
 	CHECK(r2.read_layer(0, plain) == Status::Ok);
@@ -1123,7 +1137,8 @@ void test_damage() {
 		// The second round has the predict filter in a `stored` envelope.
 		opt.codec = crc == 1 ? uint16_t(binpazer::codec::Stored) : uint16_t(0);
 		Writer w(file.writer(), img, opt, file.seeker());
-		for (size_t li = 0; li + 1 < img.layers.size(); ++li) {
+		for (size_t li = 0; li < img.layers.size(); ++li) {
+			if (li == fixture::kAliasLayer) continue;
 			std::vector<uint8_t> d = fixture::layer_data(img, li);
 			w.write_layer(li, d.data(), d.size(), li == fixture::kHdrLayer);
 		}

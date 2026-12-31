@@ -58,7 +58,6 @@ struct IpzLayer {
 	uint channels; // directory offset of the Channel records
 	uint channel_stride;
 	uint tiles; // directory offset of the tile table
-	uint tile_filter; // tile filter: a shader reads only layers with none
 	uint bits_per_pixel;
 };
 
@@ -211,7 +210,6 @@ IpzLayer ipz_layer(IpzImage img, uint index) {
 	L.channels = 0u;
 	L.channel_stride = img.channel_stride;
 	L.tiles = 0u;
-	L.tile_filter = 0u;
 	L.bits_per_pixel = 0u;
 	if (L.status != IPZ_OK) return L;
 	if (index >= img.layer_count) {
@@ -226,7 +224,6 @@ IpzLayer ipz_layer(IpzImage img, uint index) {
 	L.channel_count = IPZ_WORD(rec + 8u);
 	L.channels = IPZ_WORD(rec + 9u);
 	L.tiles = IPZ_WORD(rec + 10u);
-	L.tile_filter = IPZ_WORD(rec + 13u);
 	if (L.tile_size.x == 0u || L.tile_size.y == 0u || L.channel_count == 0u || L.channel_count > 65535u ||
 	    (L.channels & 3u) != 0u || (L.tiles & 7u) != 0u) {
 		L.status = IPZ_ERR_FORMAT;
@@ -303,13 +300,15 @@ IpzTile ipz_tile(IpzLayer L, uvec2 t) {
 		return T;
 	}
 	if (at == 0u) return T;
-	if ((at & 7u) != 0u) {
+	uint used = at & 7u;
+	at &= ~7u;
+	if (used > 1u || at == 0u) {
 		T.status = IPZ_ERR_FORMAT;
 		return T;
 	}
 	uint block = at >> 2u;
 	uint flags = IPZ_WORD(block) >> 16u;
-	if ((flags & 0x14u) != 0u || L.tile_filter != 0u) {
+	if ((flags & 0x14u) != 0u || used != 0u) {
 		T.status = IPZ_ERR_ENCODED;
 		return T;
 	}
