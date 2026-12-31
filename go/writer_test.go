@@ -47,7 +47,7 @@ func TestWriterRefusesBadImages(t *testing.T) {
 		"attribute length": func(img *Image) {
 			img.Layers[0].Attributes = []Attribute{{Name: "k", Type: AttrF64, Value: []byte{1, 2, 3}}}
 		},
-		"unknown filter": func(img *Image) { img.Layers[0].Filter = FilterPredict + 1 },
+		"unknown filter": func(img *Image) { img.Layers[0].Filter = FilterRans + 1 },
 		"large filtered tile": func(img *Image) { // the predictor bytes put it over the limit
 			l := &img.Layers[0]
 			l.Width, l.Height, l.TileWidth, l.TileHeight = 1, 0x80000000, 0, 0

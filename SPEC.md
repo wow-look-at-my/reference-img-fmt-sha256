@@ -11,7 +11,7 @@ _Headings in this document are unnumbered on purpose. Refer to a section by its 
 - **No floor on the sample size.** A channel holds any width from one bit up to a full machine word. A mask does not pay for a half float.
 - **Layers are independent.** Each layer has its own rectangle, its own tile grid, its own channel list and its own packing.
 - **Sparse by construction.** A layer stores only the tiles that a writer gives it. An absent tile reads as a fill value.
-- **Compression that knows it holds pixels.** A filter predicts each sample from its neighbors and sorts the result by bit significance before a general codec runs. The codec then works on the part of the data that is not predictable.
+- **Compression that knows it holds pixels.** One filter predicts each sample from its neighbors and sorts the result by bit significance before a general codec runs. A second filter codes the predicted samples itself, in small blocks that decode on their own. A compute shader can decode those blocks. 238
 - **A GPU reads the file as it is.** Every record is a fixed size and every field sits on a word boundary. A shader finds a sample with integer arithmetic on the file bytes.
 - **One container for the org.** The file is a normal binpazer file. Every binpazer tool walks it, lists it and validates its blocks.
 
@@ -235,7 +235,7 @@ The tile table is an array of `tiles_x * tiles_y` entries of type `u64`. The ent
 | Entry | Meaning |
 |---|---|
 | 0 | The tile is absent. Each sample in it is the `fill` of its channel. |
-| other | Bits 3 to 63 are the absolute file offset of the 8-byte header of an [Image Tile](#image-tile) block, with bits 0 to 2 of that offset as 0. A block starts on a multiple of 8, so the offset loses nothing. Bits 0 to 2 are the [filter](#tile-filters) of the tile: `0` none, `1` predict. |
+| other | Bits 3 to 63 are the absolute file offset of the 8-byte header of an [Image Tile](#image-tile) block, with bits 0 to 2 of that offset as 0. A block starts on a multiple of 8, so the offset loses nothing. Bits 0 to 2 are the [filter](#tile-filters) of the tile: `0` none, `1` predict, `2` rANS. |
 
 More than one entry can name the same block, in one layer or across layers. Each entry that names a block needs the data size that the block holds, with the filter of that entry.
 
@@ -309,7 +309,7 @@ read:   block payload  ->  codec of the envelope  ->  inverse filter  ->  tile d
 
 Each tile selects its own filter. Bits 0 to 2 of its [tile table](#tile-table) entry hold the choice, so a writer can filter the tiles that gain from it and leave the others alone. A tile with filter `0` stores the tile data as it is. A reader that finds a filter it does not know refuses the file.
 
-The filter and the codec are independent choices. A filtered tile without an envelope is legal, and so is an envelope around tile data with no filter.
+The predict filter and the codec are independent choices. A filtered tile without an envelope is legal, and so is an envelope around tile data with no filter. The rANS filter is a compression of its own, so a writer gives a rANS tile no envelope. A reader decodes an envelope around a rANS tile all the same.
 
 ### Predict filter
 
@@ -381,9 +381,147 @@ A reader inverts the four steps for each pixel, row after row. A reader refuses 
 
 Each row of each section selects its own predictor, so the filter follows the content as it changes down the tile. Every selection decodes to the same samples, so the choice is the business of the writer.
 
+### rANS filter
+
+Filter `2` is a compression of its own. It predicts each sample as the predict filter does, and it codes the result with a static rANS coder. A tile with this filter needs no codec.
+
+The filter cuts the tile into square blocks. Each block of each channel is one stream. A stream reads no sample outside its block. A reader can decode the streams in any order, and many at a time. A compute shader can decode one stream in each invocation.
+
+```
+block_side = 64
+blocks_x   = ceil(w / block_side)
+blocks_y   = ceil(h / block_side)
+blocks     = blocks_x * blocks_y
+block b    is at column (b mod blocks_x), row floor(b / blocks_x), of the grid of blocks
+coded      = the count of channels that are not pad
+```
+
+A block at the right edge or the bottom edge of the tile is smaller than `block_side`.
+
+The filtered data starts with one offset for each channel that is not `pad`, in channel order. The sections follow in the same order, with no gap between them. A `pad` channel has no section, and its bits decode as 0.
+
+```
+filtered data:
+    u32 section_offset[coded]       from the start of the filtered data
+    section 0 .. section coded-1    section_offset[0] = 4 * coded
+
+section:
+    u32 stream_offset[blocks + 1]   from the start of the section
+    table 0 .. table 15
+    stream 0 .. stream blocks-1
+
+table:
+    u16 count                       0 for a table that no sample uses
+    u16 end[count]                  end[s] = the sum of the frequencies of tokens 0 .. s
+                                    end[count-1] = 2048
+
+stream:
+    u32 x                           the state at the start
+    u16 word[]                      the words that the decoder takes, in order
+    u16 raw[]                       the raw bits of the stream, from the end of the stream toward its front
+```
+
+`stream_offset[0]` is the end of the tables. `stream_offset[b + 1]` is the end of stream `b`, and `stream_offset[blocks]` is the length of the section. Each offset is even, so each `u16` and each `u32` of the filter sits on an even offset of the tile data.
+
+A decoder holds one state `x` for each stream, an unsigned integer of 32 bits. Operations read from the stream:
+
+```
+take_word()    the next u16 of the stream
+renorm()       if x < 2^15:  x = x * 2^16 + take_word()
+
+bits(k)        for 1 <= k <= 11
+    slot = x mod 2048
+    v    = floor(slot / 2^(11-k))
+    x    = floor(x / 2048) * 2^(11-k) + slot mod 2^(11-k)
+    renorm()
+    gives v
+
+token(table)
+    slot = x mod 2048
+    s    = the token with start(s) <= slot < end[s]
+           start(0) = 0, start(s) = end[s-1]
+    x    = (end[s] - start(s)) * floor(x / 2048) + slot - start(s)
+    renorm()
+    gives s
+
+raw(m)         the next m bits of the raw bits of the stream, lowest bit first
+```
+
+The raw bits of a stream are one string of bits. They do not pass through the state. The string starts in the last `u16` of the stream and grows toward the front:
+
+```
+bit i of the string = bit (i mod 16) of the u16 at stream_end - 2 * (floor(i / 16) + 1)
+raw words           = ceil(total raw bits / 16)
+```
+
+The bits of the last raw word that the string does not use are 0.
+
+A stream holds the predictor of its block, then the coded samples of the block, row after row from the top:
+
+```
+predictor = bits(2)                 0 none, 1 left, 2 up, 3 gradient
+for each pixel of the block:
+    t = token(table[context])
+    coded = t                                   when t < 16
+    coded = (2 + t mod 2) * 2^(n-1) + raw(n-1)  otherwise, with n = 4 + floor((t - 16) / 2)
+```
+
+The context of a pixel comes from the tokens of its neighbors in the same block:
+
+```
+first row of the block:
+    c   = the token of the pixel to the left, or 0 at the first pixel
+other rows:
+    u   = the token of the pixel above
+    ul  = the token of the pixel above to the left, or u in the first column of the block
+    ur  = the token of the pixel above to the right, or u in the last column of the block
+    c   = max(u, floor((ul + ur + 1) / 2))
+context = floor(c / 2)                      when c < 8
+context = min(15, 4 + floor((c - 8) / 4))   otherwise
+```
+
+After the first row, no token of the same row takes part. A decoder therefore knows each context of a row before it reads the first token of that row.
+
+After the last pixel, `x` equals `2^15`. The words that `take_word()` gave end where the raw words start, so the stream has no byte that the decoder did not use.
+
+A coded sample turns into a raw sample as in the [predict filter](#predict-filter), with the block in the place of the tile:
+
+```
+predictor    the predictor of the stream, for each row of the block
+a, b, c      keys of pixels of the same block
+edge rules   apply at the first row and the first column of the block
+```
+
+The tables of a section serve each stream of the section. A channel of `n` bits has a limit on the tokens of its tables, so that a coded sample always fits the channel:
+
+```
+count <= 2^n        when n < 4
+count <= 2n + 8     otherwise
+```
+
+A writer builds a stream backward. It starts with `x = 2^15`. It takes the steps of the decoder from the last to the first. A token `s` is a step with `start(s)` and `freq = end[s] - start(s)`. A call `bits(k)` that gives `v` is a step with `freq = 2^(11-k)` and `start = v * freq`.
+
+```
+step with start and freq:
+    if x >= freq * 2^20:  put_word(x mod 2^16)    x = floor(x / 2^16)
+    x = floor(x / freq) * 2048 + x mod freq + start
+```
+
+The last `x` is the state at the start of the stream. The words follow it in the reverse of the order in which the writer put them. The raw words follow those, and the raw word with bit 0 of the string is the last `u16` of the stream.
+
+A reader refuses a tile when:
+
+- an offset does not match the layout above,
+- a table has a `count` over the limit, an `end` below the one before it, or a last `end` that is not 2048,
+- a stream takes a token from a table with a `count` of 0,
+- a stream runs out of words or of raw bits, or does not end as above,
+- an unused bit of the last raw word is not 0.
+
 ### Size
 
 The logical payload length of a tile block is fixed by the layer, the size of the tile and the filter of the tile. It equals `data_size` when the tile has no filter, and `filtered_size` when the tile has the predict filter. This holds for every tile table entry that names the block. `data_size` and `filtered_size` are less than `2^32`.
+
+A tile with the rANS filter has no fixed length. Its offsets give its layout, and its length is less than `2^32`. Each entry that names its block needs the same tile size and the same list of channels that are not `pad`.
 
 ## Reader algorithm
 
@@ -404,8 +542,9 @@ A reader MUST ignore reserved fields and unknown flag bits.
 - Write the Block Index and the footer, so a reader finds the directory with one seek.
 - Set padding bits, `pad` channels and reserved fields to 0.
 - Leave the directory uncompressed. A program can then map it and a shader can read it.
-- With a codec, encode each tile with the predict filter and without it, and keep the smaller block. The filter gains a lot on most image data and loses a little on some, and a writer cannot know which before it tries.
-- Leave a tile without a filter and without an envelope when a GPU must read it or write it.
+- With a codec, encode each tile with each filter and with none, and keep the smallest block. Each filter gains a lot on some image data and loses on other data, and a writer cannot know which before it tries.
+- Leave a tile without a filter and without an envelope when a shader must sample it in place or write it.
+- Use the rANS filter for a tile that a shader decodes.
 
 ### Canonical layout
 
@@ -429,7 +568,45 @@ Directory payload:
 
 Each record array and each tile table starts on a multiple of 8. Each name and each value starts on a multiple of 4, and a value of a 64-bit type on a multiple of 8. An empty array, an empty name and an empty value take no bytes and have the offset 0. All padding is `0x00`. The payload ends at the last byte of the last item.
 
-Tile filter: a layer has a policy. With `none`, no tile has a filter. With `predict`, each tile has the predict filter. With the automatic policy, a writer that has no codec uses no filter. A writer that has a codec encodes each tile both ways and keeps the smaller block, and no filter wins when the two blocks have the same size. With the `stored` codec the block sizes are `data_size` and `filtered_size`.
+Tile filter: a layer has a policy. With `none`, no tile has a filter. With `predict` or `rANS`, each tile has that filter. With the automatic policy, a writer that has no codec uses no filter. A writer that has a codec makes a block for each choice and keeps the smallest. On a tie the lower filter value wins.
+
+```
+choice     block payload                         length of the payload
+none       an envelope around the tile data      16 + the bytes of the codec    stored codec: 16 + data_size
+predict    an envelope around the filtered data  16 + the bytes of the codec    stored codec: 16 + filtered_size
+rANS       the filtered data, with no envelope   the bytes of the filtered data
+```
+
+The 16 bytes are the header of the Compression Envelope. A rANS block has no envelope under any policy and any codec, and it needs no codec.
+
+A writer makes no rANS block for a tile whose streams could pass the 32-bit offsets of the filter. With the automatic policy the other choices remain. With the `rANS` policy the writer refuses the tile.
+
+```
+samples = w * h * coded
+worst   = 2 * data_size + 4 * samples + coded * (8 * blocks + 8192)
+no rANS block when worst > 2^32 - 1
+```
+
+rANS filter:
+
+Each block of each channel takes the predictor with the lowest cost, and the lowest number among equal costs. The cost is the sum of `bit_length` of the coded samples of the block. In a block of one row, each predictor but `none` equals `left`.
+
+Each table comes from the counts of its tokens over the whole tile:
+
+```
+count[t]  = the samples of the channel with this context and token t
+total     = the sum of count[t]
+count     = 1 + the highest t with count[t] > 0, or 0 when total = 0
+freq[t]   = 0                                         when count[t] = 0
+freq[t]   = max(1, floor(count[t] * 2048 / total))    otherwise
+spare     = 2048 - the sum of freq[t]
+if spare > 0:     freq[m] = freq[m] + spare     m = the t with the highest count[t], the lowest such t
+while spare < 0:  m = the t with the highest freq[t], the lowest such t
+                  cut = min(-spare, freq[m] - 1)
+                  freq[m] = freq[m] - cut       spare = spare + cut
+```
+
+A stream holds each word that its decoder takes, and no other word.
 
 Predict filter:
 
@@ -456,6 +633,7 @@ bit_length(v) = 1 + floor(log2(v))    for v > 0
 - The filter bits of each tile table entry hold a value from the tile table section.
 - The logical payload length of each tile block equals the [size](#size) that every entry that names it implies.
 - In a tile with the predict filter, each predictor of each section is in the list.
+- A tile with the rANS filter passes each check that the [rANS filter](#rans-filter) section lists.
 - Reserved fields and reserved flag bits are 0.
 - Padding bits and the bits of `pad` channels are 0.
 
@@ -469,7 +647,7 @@ The format keeps this path free of byte work:
 - Each directory field is a whole number of 16-bit or 32-bit units at an aligned offset.
 - Record arrays have a fixed stride. No name has to be read to find a sample.
 
-A shader cannot run a compression codec and cannot check a CRC, and the predict filter needs each pixel before the next one. A file for the GPU therefore stores its tiles with no filter and no envelope. A shader that writes tile data leaves `has_crc` clear on those tile blocks.
+A shader cannot run a general compression codec and cannot check a CRC, and the predict filter needs each pixel before the next one. A shader therefore samples in place only a tile with no filter and no envelope. It decodes a tile with the rANS filter and no envelope stream by stream, one stream in each invocation. A shader that writes tile data leaves `has_crc` clear on those tile blocks.
 
 A host that wants a shader to write a file first writes the file with every tile present and zero. The shader then replaces the words of each tile payload. The bytes after the payload up to the next multiple of 8 are block padding and stay 0.
 

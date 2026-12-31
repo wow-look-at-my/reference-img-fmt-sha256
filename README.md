@@ -13,62 +13,69 @@ See **[SPEC.md](./SPEC.md)** for the format. The file is a [binpazer](https://gi
 | sample widths | 1 to 64 bits for the integer and normalized types |
 | packing | interleaved pixels or one plane per channel, bit-exact with no byte floor |
 | sparse data | a layer is a grid of tiles, and a tile that is absent reads as a fill value |
-| compression | per tile: a filter that predicts each sample from its neighbors, then any codec binpazer has |
+| compression | per tile, the smallest of: a predict filter in front of any codec binpazer has, or a rANS coding that a compute shader decodes |
 | attributes | named bytes, text and number arrays on the file and on each layer |
 
 A layer with one `uint` channel of 1 bit is a mask at one bit per pixel.
 
 ## Compression
 
-A codec such as zstd sees bytes. It does not know that a pixel looks like its neighbors, or that the low bits of a float are noise. The high bits are not. The **predict filter** tells it. Before the codec runs, the filter:
+A codec such as zstd sees bytes. It does not know that a pixel looks like its neighbors, or that the low bits of a float are noise. The high bits are not. The format has filters that know. Both are lossless, and both work on every sample type and width.
+
+The **predict filter** runs in front of a codec. Before the codec sees a tile, the filter:
 
 - takes each channel on its own, whatever the packing of the layer is,
 - maps floats and signed samples to integers that keep the order of the values,
 - replaces each sample with its difference from a prediction, with the best of several predictors for each row,
 - splits the differences into byte planes, so the quiet high bytes sit together.
 
-It is lossless. It works on every sample type and width. A writer turns it on when the tiles get a codec. A layer can turn it off.
+The **rANS filter** is a compression of its own and needs no codec. It predicts each sample the same way. Then it codes the result with a static rANS coder, and the tables of the coder follow the neighbors of each sample. The filter cuts a tile into small blocks that decode on their own. A reader can therefore decode them side by side, and a compute shader decodes one block of one channel in each invocation.
 
-The filter does not win on every tile. Flat data and channels that change together can pack better as plain bytes. So the choice is per tile: with a codec, the writer encodes each tile both ways and keeps the smaller block. The result is never larger than the codec alone.
+No coding wins on every tile. Flat data packs best as plain bytes in a codec, and regular data can favor the predict filter. So the choice is per tile: with a codec, the writer makes each candidate and keeps the smallest block. The result is never larger than the codec alone.
 
-A G-buffer of a ray-cast scene, in render target formats, with that per-tile choice:
+A G-buffer of a ray-cast scene, in render target formats. "Automatic" is that per-tile choice with zstd as the codec:
 
-| G-buffer target, 1920 x 1080 | Raw KiB | zstd alone | filter + zstd | Smaller by | lz4 alone | filter + lz4 |
+| G-buffer target, 1920 x 1080 | Raw KiB | zstd alone | predict + zstd | rANS | Automatic | Smaller than zstd alone |
 |---|---:|---:|---:|---:|---:|---:|
-| albedo: RGBA unorm 8 | 8100 | 923 | 838 | 9% | 1734 | 1677 |
-| normal: RGB unorm 10, 2 unused | 8100 | 596 | 131 | 78% | 655 | 256 |
-| normal, octahedral: RG snorm 16 | 8100 | 614 | 204 | 67% | 661 | 295 |
-| depth: float 32 | 8100 | 529 | 210 | 60% | 683 | 268 |
-| material: roughness, metal unorm 8 | 4050 | 705 | 471 | 33% | 1220 | 824 |
-| motion: RG float 16 | 8100 | 132 | 98 | 26% | 224 | 191 |
-| object id: uint 16 | 4050 | 9 | 7 | 25% | 32 | 26 |
-| lighting: R11 G11 B10 ufloat | 8100 | 1048 | 931 | 11% | 1796 | 1757 |
-| **all** | 56700 | 4561 | 2893 | 37% | 7007 | 5297 |
+| albedo: RGBA unorm 8 | 8100 | 923 | 869 | 662 | 619 | 33% |
+| normal: RGB unorm 10, 2 unused | 8100 | 596 | 132 | 162 | 131 | 78% |
+| normal, octahedral: RG snorm 16 | 8100 | 614 | 205 | 251 | 204 | 67% |
+| depth: float 32 | 8100 | 529 | 210 | 272 | 210 | 60% |
+| material: roughness, metal unorm 8 | 4050 | 705 | 471 | 416 | 412 | 42% |
+| motion: RG float 16 | 8100 | 132 | 98 | 130 | 98 | 26% |
+| object id: uint 16 | 4050 | 9 | 7 | 11 | 7 | 25% |
+| lighting: R11 G11 B10 ufloat | 8100 | 1048 | 956 | 742 | 710 | 32% |
+| **all** | 56700 | 4561 | 2952 | 2650 | 2394 | 48% |
 
 Content with noise in it, as a camera or a path tracer gives:
 
-| Content, 1024 x 1024 | Raw KiB | zstd alone | filter + zstd | Smaller by |
-|---|---:|---:|---:|---:|
-| color: RGBA unorm 8 | 4096 | 2632 | 1219 | 54% |
-| radiance: RGB float 16 | 6144 | 5133 | 2541 | 50% |
-| depth: float 32 | 4096 | 3312 | 1599 | 52% |
-| normal: XYZ snorm 16 | 6144 | 5832 | 4129 | 29% |
-| object id: uint 20 | 2560 | 20 | 20 | 0% |
-| mask: uint 1 | 128 | 13 | 13 | 0% |
-| packed: RGB unorm 10, A uint 2 | 4096 | 3826 | 1402 | 63% |
-| sensor: unorm 12 | 1536 | 1495 | 687 | 54% |
-| mixed planar: float 16, unorm 4, uint 20 | 5120 | 1768 | 770 | 56% |
-| **all** | 33920 | 24035 | 12383 | 48% |
-
-The noisy content again with each codec, and the speed of the C++ library on one core (`-O3 -march=native`, a 2.1 GHz Xeon):
-
-| Codec | Alone KiB | With filter KiB | Write MiB/s alone | Write MiB/s filter | Read MiB/s alone | Read MiB/s filter |
+| Noisy content, 1024 x 1024 | Raw KiB | zstd alone | predict + zstd | rANS | Automatic | Smaller than zstd alone |
 |---|---:|---:|---:|---:|---:|---:|
-| zstd | 24035 | 12383 | 312 | 114 | 804 | 176 |
-| lz4 | 28315 | 16305 | 1078 | 201 | 3155 | 183 |
-| deflate | 23041 | 12155 | 28 | 12 | 177 | 126 |
+| color: RGBA unorm 8 | 4096 | 2632 | 1219 | 1005 | 1005 | 62% |
+| radiance: RGB float 16 | 6144 | 5133 | 2541 | 2524 | 2524 | 51% |
+| depth: float 32 | 4096 | 3312 | 1599 | 1549 | 1549 | 53% |
+| normal: XYZ snorm 16 | 6144 | 5832 | 4129 | 3853 | 3853 | 34% |
+| object id: uint 20 | 2560 | 20 | 35 | 27 | 20 | 0% |
+| mask: uint 1 | 128 | 13 | 16 | 12 | 12 | 6% |
+| packed: RGB unorm 10, A uint 2 | 4096 | 3826 | 1402 | 1218 | 1218 | 68% |
+| sensor: unorm 12 | 1536 | 1495 | 687 | 681 | 681 | 54% |
+| mixed planar: float 16, unorm 4, uint 20 | 5120 | 1768 | 770 | 700 | 700 | 60% |
+| **all** | 33920 | 24035 | 12400 | 11574 | 11567 | 52% |
 
-lz4 behind the filter gives a smaller file than zstd alone. The write speed includes both encodings of each tile. A layer that sets `filter = Filter::Predict` skips the comparison and writes at about the speed of the codec. Tiles are independent. A program can filter and compress them on several threads.
+Both sets together, with the speed of the C++ library on one core (`-O3 -march=native`, a 2.1 GHz Xeon):
+
+| Coding | KiB | Write MiB/s | Read MiB/s |
+|---|---:|---:|---:|
+| zstd alone | 28597 | 505 | 1154 |
+| lz4 alone | 35323 | 1352 | 3264 |
+| predict + zstd | 15353 | 236 | 233 |
+| predict + lz4 | 21760 | 319 | 259 |
+| rANS | 14225 | 97 | 136 |
+| automatic with zstd | 13962 | 60 | 172 |
+
+The smaller codings cost speed. The automatic choice makes each candidate of each tile. It writes slowest. A layer that names its filter skips the comparison. The library runs on one core. Tiles are independent, and so are the blocks of a rANS tile.
+
+A program can spread them over several threads.
 
 By code in this repository: `cpp/gbuffer.hpp` renders the G-buffer and `cpp/content.hpp` makes the noisy content, both data sets are made. Neither is a capture from a real renderer. `make -C cpp bench` prints the tables. Speeds depend on the machine: read them as a ratio.
 
@@ -123,7 +130,13 @@ opt.codecs = binpazer_codecs();
 Writer w(file.writer(), img, opt, file.seeker());
 ```
 
-Build with `-O3`. The filter is plain loops that the compiler turns into vector code at that level.
+A layer can name its coding in place of that choice. The rANS filter needs no codec library:
+
+```cpp
+color.filter = Filter::Rans;                  // rANS tiles: no codec, and a compute shader decodes them
+```
+
+Build with `-O3`. The filters are plain loops that the compiler turns into vector code at that level.
 
 ## GPU
 
@@ -144,7 +157,23 @@ float value = refimg_to_float(C, raw);
 
 With `REFIMG_ENCODE`, `refimg_encode_word` builds one word of tile data per invocation, so a compute shader writes a tile with no data race. The host first writes the file with the tiles present and zero, then the shader fills them. `REFIMG_FP64` adds the double conversions.
 
-A shader reads tiles that have no Compression Envelope. It reports any other tile with a status code and never guesses.
+A shader samples in place a tile that has no filter and no Compression Envelope. It reports any other tile with a status code and never guesses.
+
+A shader also decodes compressed tiles. With `REFIMG_RANS`, a compute shader reads a tile that has the rANS filter. Each block of each channel is one stream, and one invocation decodes one stream. The samples go to a function of yours, so they land in your own texture or buffer:
+
+```glsl
+#define REFIMG_RANS
+#include "refimg.glsl"
+
+void refimg_store(uint channel, ivec2 pixel, uvec2 raw) {       // yours: called once for each sample
+    imageStore(target, pixel, vec4(refimg_to_float(C, raw)));
+}
+
+RefimgTile T = refimg_rans_tile(L, tile);                        // a tile of 64 x 64 blocks
+uint status  = refimg_rans_stream(L, C, T, gl_GlobalInvocationID.xy);   // one block of channel C
+```
+
+Dispatch one invocation for each block that `refimg_rans_blocks(T)` counts, for each channel.
 
 ## Go
 

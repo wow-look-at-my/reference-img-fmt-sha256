@@ -134,13 +134,17 @@ func (a Attribute) F64s() []float64 { return fromWords(a.Value, math.Float64from
 const (
 	entryFilterBits uint64 = 7
 	entryPredict    uint64 = 1
+	entryRans       uint64 = 2
 )
 
 func entryOffset(entry uint64) uint64 { return entry &^ entryFilterBits }
 
 func entryFilter(entry uint64) Filter {
-	if entry&entryFilterBits == entryPredict {
+	switch entry & entryFilterBits {
+	case entryPredict:
 		return FilterPredict
+	case entryRans:
+		return FilterRans
 	}
 	return FilterNone
 }
@@ -153,6 +157,7 @@ const (
 	FilterAuto Filter = iota
 	FilterNone
 	FilterPredict
+	FilterRans
 )
 
 func (f Filter) String() string {
@@ -163,6 +168,8 @@ func (f Filter) String() string {
 		return "none"
 	case FilterPredict:
 		return "predict"
+	case FilterRans:
+		return "rans"
 	}
 	return fmt.Sprintf("filter %d", uint32(f))
 }

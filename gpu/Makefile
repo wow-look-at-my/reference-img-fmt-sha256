@@ -6,7 +6,7 @@ BINPAZER ?= ../deps/bin-file-fmt
 CORE     := $(BINPAZER)/c/binpazer.c
 INCLUDE  := -I../cpp -I$(BINPAZER)/c -I$(BINPAZER)/cpp
 TESTDATA := ../testdata
-SHADERS  := decode encode convert fp64
+SHADERS  := decode encode convert fp64 rans
 GLSLANG  ?= glslangValidator
 
 .PHONY: test vulkan-check clean
