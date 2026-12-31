@@ -66,10 +66,10 @@ int main(int argc, char **argv) {
 	};
 	const Codec codecs[] = {{"zstd", binpazer::codec::Zstd}, {"lz4", binpazer::codec::Lz4}, {"deflate", binpazer::codec::Deflate}};
 
-	std::printf("| Content, %u x %u | Raw KiB | zstd alone | predict + zstd | Smaller by |\n|---|---:|---:|---:|---:|\n", size, size);
+	std::printf("| Content, %u x %u | Raw KiB | zstd alone | filter + zstd | Smaller by |\n|---|---:|---:|---:|---:|\n", size, size);
 	size_t raw_total = 0, alone_total = 0, filtered_total = 0;
 	for (const content::Case &c : cases) {
-		Result alone = run(c, binpazer::codec::Zstd, Filter::None), filtered = run(c, binpazer::codec::Zstd, Filter::Predict);
+		Result alone = run(c, binpazer::codec::Zstd, Filter::None), filtered = run(c, binpazer::codec::Zstd, Filter::Auto);
 		raw_total += c.data.size();
 		alone_total += alone.bytes;
 		filtered_total += filtered.bytes;
@@ -79,12 +79,12 @@ int main(int argc, char **argv) {
 	std::printf("| **all** | %zu | %zu | %zu | %.0f%% |\n\n", raw_total / 1024, alone_total / 1024, filtered_total / 1024,
 	            100.0 * (1.0 - double(filtered_total) / double(alone_total)));
 
-	std::printf("| Codec | Alone KiB | With predict KiB | Write MiB/s alone | Write MiB/s predict | Read MiB/s alone | Read MiB/s predict |\n");
+	std::printf("| Codec | Alone KiB | With filter KiB | Write MiB/s alone | Write MiB/s filter | Read MiB/s alone | Read MiB/s filter |\n");
 	std::printf("|---|---:|---:|---:|---:|---:|---:|\n");
 	for (const Codec &codec : codecs) {
 		Result alone, filtered;
 		for (const content::Case &c : cases) {
-			Result a = run(c, codec.id, Filter::None), f = run(c, codec.id, Filter::Predict);
+			Result a = run(c, codec.id, Filter::None), f = run(c, codec.id, Filter::Auto);
 			alone.bytes += a.bytes;
 			alone.write_seconds += a.write_seconds;
 			alone.read_seconds += a.read_seconds;
@@ -99,11 +99,11 @@ int main(int argc, char **argv) {
 
 	// The same comparison for the render targets of a ray-cast scene, for zstd and for lz4.
 	uint32_t gw = size * 15 / 8, gh = size * 135 / 128;
-	std::printf("\n| G-buffer target, %u x %u | Raw KiB | zstd alone | predict + zstd | Smaller by | lz4 alone | predict + lz4 |\n|---|---:|---:|---:|---:|---:|---:|\n", gw, gh);
+	std::printf("\n| G-buffer target, %u x %u | Raw KiB | zstd alone | filter + zstd | Smaller by | lz4 alone | filter + lz4 |\n|---|---:|---:|---:|---:|---:|---:|\n", gw, gh);
 	size_t t[5] = {0, 0, 0, 0, 0};
 	for (const content::Case &c : gbuffer::cases(gw, gh)) {
-		size_t a = run(c, binpazer::codec::Zstd, Filter::None).bytes, f = run(c, binpazer::codec::Zstd, Filter::Predict).bytes;
-		size_t la = run(c, binpazer::codec::Lz4, Filter::None).bytes, lf = run(c, binpazer::codec::Lz4, Filter::Predict).bytes;
+		size_t a = run(c, binpazer::codec::Zstd, Filter::None).bytes, f = run(c, binpazer::codec::Zstd, Filter::Auto).bytes;
+		size_t la = run(c, binpazer::codec::Lz4, Filter::None).bytes, lf = run(c, binpazer::codec::Lz4, Filter::Auto).bytes;
 		std::printf("| %s | %zu | %zu | %zu | %.0f%% | %zu | %zu |\n", c.name, c.data.size() / 1024, a / 1024, f / 1024, 100.0 * (1.0 - double(f) / double(a)), la / 1024, lf / 1024);
 		t[0] += c.data.size();
 		t[1] += a;
