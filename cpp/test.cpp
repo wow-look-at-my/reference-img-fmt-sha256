@@ -805,7 +805,7 @@ void test_reader_errors() {
 	CHECK(tile_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) + 16); })) ==
 	      Status::Format);
 	// The entry names the Block Type Table.
-	CHECK(tile_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 72); })) == Status::Format);
+	CHECK(tile_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 80); })) == Status::Format);
 	CHECK(tile_status(raw_file(good, {1, 2, 3}).bytes) == Status::Format);
 	CHECK(tile_status(raw_file(good, std::vector<uint8_t>(4096, 0), binpazer::flag::Critical,
 	                           binpazer::flag::Critical | binpazer::flag::LargeMode)
