@@ -268,10 +268,10 @@ func TestPredictedTileInAFile(t *testing.T) {
 	f := &memFile{}
 	w, err := NewWriter(f, predictImage(), &WriterOptions{NoCRC: true, Codec: binpazer.CodecStored})
 	require.NoError(t, err)
-	require.Equal(t, FilterPredict, w.Image().Layers[0].Filter)
 	require.NoError(t, w.WriteLayer(0, data, false))
 	require.NoError(t, w.Finish())
 	r := mustOpen(t, f.bytes)
+	assert.Equal(t, FilterPredict, r.TileFilter(0, 0, 0))
 	got, err := r.ReadLayer(0)
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
@@ -283,48 +283,12 @@ func TestPredictedTileInAFile(t *testing.T) {
 
 	// Tile data with no filter has another length than the filter gives.
 	img := predictImage()
-	img.Layers[0].Filter = FilterPredict
 	raw := newRawFile(t, imageDefs())
-	d, err := BuildDirectory(&img, [][]uint64{{raw.block(TileTypeID, critical, data)}})
+	d, err := BuildDirectory(&img, [][]uint64{{raw.block(TileTypeID, critical, data) | entryPredict}})
 	require.NoError(t, err)
 	raw.block(DirectoryTypeID, critical, d)
 	_, err = readFirstTile(t, raw.finish())
 	require.ErrorIs(t, err, ErrFormat)
-}
-
-// Auto gives no filter when the tiles get no codec, and a layer can ask for one all the same.
-func TestAutoFilter(t *testing.T) {
-	img := predictImage()
-	second := img.Layers[0]
-	second.Name = "q"
-	second.Filter = FilterPredict
-	img.Layers = append(img.Layers, second)
-	f := &memFile{}
-	w, err := NewWriter(f, img, nil)
-	require.NoError(t, err)
-	require.Equal(t, FilterAuto, img.Layers[0].Filter)
-	assert.Equal(t, FilterNone, w.Image().Layers[0].Filter)
-	assert.Equal(t, FilterPredict, w.Image().Layers[1].Filter)
-	data := bytes.Repeat([]byte{0xFF}, 24)
-	require.NoError(t, w.WriteLayer(0, data, false))
-	require.ErrorIs(t, w.ShareTile(1, 0, 0, 0, 0, 0), ErrInvalid)
-	require.NoError(t, w.WriteLayer(1, data, false))
-	require.NoError(t, w.Finish())
-	r := mustOpen(t, f.bytes)
-	assert.Equal(t, FilterNone, r.Image().Layers[0].Filter)
-	assert.Equal(t, FilterPredict, r.Image().Layers[1].Filter)
-	plain, err := r.ReadLayer(0)
-	require.NoError(t, err)
-	assert.Equal(t, data, plain)
-	filtered, err := r.ReadLayer(1)
-	require.NoError(t, err)
-	assert.Equal(t, bytes.Repeat([]byte{0xFF, 0x0F}, 12), filtered)
-
-	d, err := BuildDirectory(&img, [][]uint64{{0}, {0}})
-	require.NoError(t, err)
-	parsed, _, err := ParseDirectory(d)
-	require.NoError(t, err)
-	assert.Equal(t, FilterNone, parsed.Layers[0].Filter, "a directory has no value for auto")
 }
 
 func TestFilterNames(t *testing.T) {
@@ -332,17 +296,3 @@ func TestFilterNames(t *testing.T) {
 	assert.Equal(t, "filter 7", Filter(7).String())
 }
 
-// A layer of pad channels alone has an empty tile after the filter.
-func TestPredictPadLayer(t *testing.T) {
-	img := Image{Layers: []Layer{{Name: "pads", Width: 3, Height: 2, Channels: []Channel{{Type: Pad, Bits: 8}}}}}
-	for _, codec := range []uint16{binpazer.CodecStored, binpazer.CodecDeflate, binpazer.CodecZstd, binpazer.CodecLZ4} {
-		f := &memFile{}
-		w, err := NewWriter(f, img, &WriterOptions{Codec: codec})
-		require.NoError(t, err)
-		require.NoError(t, w.WriteLayer(0, make([]byte, 6), false))
-		require.NoError(t, w.Finish())
-		got, err := mustOpen(t, f.bytes).ReadLayer(0)
-		require.NoError(t, err, "codec %d", codec)
-		assert.Equal(t, make([]byte, 6), got)
-	}
-}

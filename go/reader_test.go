@@ -63,6 +63,11 @@ func TestTileBlockErrors(t *testing.T) {
 	})
 	_, err := readFirstTile(t, directory)
 	require.ErrorIs(t, err, ErrFormat, "the entry names the directory")
+	_, err = readFirstTile(t, patchedFile(t, func(d []byte) []byte {
+		d[tiles] |= byte(entryPredict)
+		return d
+	}))
+	require.ErrorIs(t, err, ErrFormat, "the entry gives a plain block the predict filter")
 	_, err = readFirstTile(t, patchedFile(t, put64(tiles, 72)))
 	require.ErrorIs(t, err, ErrFormat, "the entry names the Block Type Table")
 	_, err = readFirstTile(t, smallFile(t, critical, []byte{1, 2, 3}, critical, 1))
