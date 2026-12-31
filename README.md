@@ -64,9 +64,9 @@ The noisy content with each codec, and the speed of the C++ library on one core 
 
 | Codec | Alone KiB | With filter KiB | Write MiB/s alone | Write MiB/s filter | Read MiB/s alone | Read MiB/s filter |
 |---|---:|---:|---:|---:|---:|---:|
-| zstd | 24035 | 12383 | 271 | 102 | 743 | 153 |
-| lz4 | 28315 | 16305 | 985 | 212 | 3148 | 184 |
-| deflate | 23041 | 12155 | 27 | 12 | 164 | 119 |
+| zstd | 24035 | 12383 | 312 | 114 | 804 | 176 |
+| lz4 | 28315 | 16305 | 1078 | 201 | 3155 | 183 |
+| deflate | 23041 | 12155 | 28 | 12 | 177 | 126 |
 
 lz4 behind the filter gives a smaller file than zstd alone. The write speed includes both encodings of each tile. A layer that sets `filter = Filter::Predict` skips the comparison and writes faster. Tiles are independent. A program can filter and compress them on several threads.
 
