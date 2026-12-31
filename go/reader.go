@@ -3,7 +3,6 @@
 package imgpazer
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -16,8 +15,6 @@ const DefaultMaxAlloc int64 = 1 << 30
 
 const (
 	blockHeaderSize   = 8
-	envelopeFixedSize = 16
-	envelopeGUIDSize  = 32
 
 	// Type ids are short integers, so no conformant Block Type Table holds more entries.
 	maxTypeEntries = 65536
@@ -264,53 +261,4 @@ func (r *Reader) readBlock(at, size uint64) ([]byte, error) {
 		return payload, nil
 	}
 	return decodeEnvelope(payload, size)
-}
-
-// parseEnvelope splits a compressed payload into its Compression Envelope and the codec bytes.
-func parseEnvelope(payload []byte) (binpazer.Compression, []byte, error) {
-	var c binpazer.Compression
-	if len(payload) < envelopeFixedSize {
-		return c, nil, malformed("a tile block is shorter than a Compression Envelope")
-	}
-	c.CodecID = binary.LittleEndian.Uint16(payload)
-	if c.CodecID == binpazer.CodecInvalid || binary.LittleEndian.Uint16(payload[2:]) != 0 ||
-		binary.LittleEndian.Uint32(payload[4:]) != 0 {
-		return c, nil, malformed("a tile block has a bad Compression Envelope")
-	}
-	c.UncompressedLen = binary.LittleEndian.Uint64(payload[8:])
-	body := payload[envelopeFixedSize:]
-	if c.CodecID == binpazer.CodecByGUID {
-		if len(payload) < envelopeGUIDSize {
-			return c, nil, malformed("a tile block is shorter than a Compression Envelope")
-		}
-		copy(c.CodecGUID[:], body)
-		body = payload[envelopeGUIDSize:]
-	}
-	c.StoredLen = uint64(len(body))
-	return c, body, nil
-}
-
-func decodeEnvelope(payload []byte, size uint64) ([]byte, error) {
-	c, body, err := parseEnvelope(payload)
-	if err != nil {
-		return nil, err
-	}
-	// This check comes before the codec runs, so a hostile length costs nothing.
-	if c.UncompressedLen != size {
-		return nil, malformed("a tile decodes to %d bytes and needs %d", c.UncompressedLen, size)
-	}
-	if c.CodecID == binpazer.CodecStored {
-		if c.StoredLen != size {
-			return nil, malformed("a stored tile has %d bytes and needs %d", c.StoredLen, size)
-		}
-		return body, nil
-	}
-	out := make([]byte, size)
-	if _, err := binpazer.DecompressInto(c, out, body); err != nil {
-		if errors.Is(err, binpazer.ErrCodecUnavailable) {
-			return nil, fmt.Errorf("imgpazer: tile block: %w", err)
-		}
-		return nil, malformed("codec %d did not decode the tile: %w", c.CodecID, err)
-	}
-	return out, nil
 }

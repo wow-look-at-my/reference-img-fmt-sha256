@@ -167,6 +167,40 @@ func TestEnvelopes(t *testing.T) {
 	}
 }
 
+// A codec stream must end where the tile ends, with a good trailer and nothing after it.
+func TestDamagedCodecStreams(t *testing.T) {
+	tile := smallFile(t, critical, smallTile, critical, 1)
+	want, err := readFirstTile(t, tile)
+	require.NoError(t, err)
+	for name, codec := range map[string]uint16{
+		"deflate": binpazer.CodecDeflate, "zstd": binpazer.CodecZstd, "lz4": binpazer.CodecLZ4,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body, err := binpazer.Compress(codec, smallTile)
+			require.NoError(t, err)
+			read := func(body []byte) ([]byte, error) {
+				payload := envelope(codec, uint64(len(smallTile)), body...)
+				return readFirstTile(t, smallFile(t, critical|binpazer.FlagCompressed, payload, critical, 1))
+			}
+			got, err := read(body)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+			for n := range body {
+				_, err := read(body[:n])
+				require.ErrorIs(t, err, ErrFormat, "cut at %d", n)
+			}
+			_, err = read(append(bytes.Clone(body), 0x5A))
+			require.ErrorIs(t, err, ErrFormat, "a byte follows the stream")
+			if codec != binpazer.CodecDeflate { // the others end with a checksum
+				bad := bytes.Clone(body)
+				bad[len(bad)-1] ^= 1
+				_, err = read(bad)
+				require.ErrorIs(t, err, ErrFormat, "bad checksum")
+			}
+		})
+	}
+}
+
 func TestFilesThatAreNotImages(t *testing.T) {
 	_, err := openBytes(nil, nil)
 	assert.ErrorIs(t, err, binpazer.ErrTruncated)
