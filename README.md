@@ -33,44 +33,49 @@ The **rANS filter** is a compression of its own and needs no codec. It predicts 
 
 No coding wins on every tile. Flat data packs best as plain bytes in a codec, and regular data can favor the predict filter. So the choice is per tile: with a codec, the writer makes each candidate and keeps the smallest block. The result is never larger than the codec alone.
 
-A G-buffer of a ray-cast scene, in render target formats, with that per-tile choice:
+A G-buffer of a ray-cast scene, in render target formats. "Automatic" is that per-tile choice with zstd as the codec:
 
-| G-buffer target, 1920 x 1080 | Raw KiB | zstd alone | filter + zstd | Smaller by | lz4 alone | filter + lz4 |
+| G-buffer target, 1920 x 1080 | Raw KiB | zstd alone | predict + zstd | rANS | Automatic | Smaller than zstd alone |
 |---|---:|---:|---:|---:|---:|---:|
-| albedo: RGBA unorm 8 | 8100 | 923 | 838 | 9% | 1734 | 1677 |
-| normal: RGB unorm 10, 2 unused | 8100 | 596 | 131 | 78% | 655 | 256 |
-| normal, octahedral: RG snorm 16 | 8100 | 614 | 204 | 67% | 661 | 295 |
-| depth: float 32 | 8100 | 529 | 210 | 60% | 683 | 268 |
-| material: roughness, metal unorm 8 | 4050 | 705 | 471 | 33% | 1220 | 824 |
-| motion: RG float 16 | 8100 | 132 | 98 | 26% | 224 | 191 |
-| object id: uint 16 | 4050 | 9 | 7 | 25% | 32 | 26 |
-| lighting: R11 G11 B10 ufloat | 8100 | 1048 | 931 | 11% | 1796 | 1757 |
-| **all** | 56700 | 4561 | 2893 | 37% | 7007 | 5297 |
+| albedo: RGBA unorm 8 | 8100 | 923 | 869 | 662 | 619 | 33% |
+| normal: RGB unorm 10, 2 unused | 8100 | 596 | 132 | 162 | 131 | 78% |
+| normal, octahedral: RG snorm 16 | 8100 | 614 | 205 | 251 | 204 | 67% |
+| depth: float 32 | 8100 | 529 | 210 | 272 | 210 | 60% |
+| material: roughness, metal unorm 8 | 4050 | 705 | 471 | 416 | 412 | 42% |
+| motion: RG float 16 | 8100 | 132 | 98 | 130 | 98 | 26% |
+| object id: uint 16 | 4050 | 9 | 7 | 11 | 7 | 25% |
+| lighting: R11 G11 B10 ufloat | 8100 | 1048 | 956 | 742 | 710 | 32% |
+| **all** | 56700 | 4561 | 2952 | 2650 | 2394 | 48% |
 
 Content with noise in it, as a camera or a path tracer gives:
 
-| Content, 1024 x 1024 | Raw KiB | zstd alone | filter + zstd | Smaller by |
-|---|---:|---:|---:|---:|
-| color: RGBA unorm 8 | 4096 | 2632 | 1219 | 54% |
-| radiance: RGB float 16 | 6144 | 5133 | 2541 | 50% |
-| depth: float 32 | 4096 | 3312 | 1599 | 52% |
-| normal: XYZ snorm 16 | 6144 | 5832 | 4129 | 29% |
-| object id: uint 20 | 2560 | 20 | 20 | 0% |
-| mask: uint 1 | 128 | 13 | 13 | 0% |
-| packed: RGB unorm 10, A uint 2 | 4096 | 3826 | 1402 | 63% |
-| sensor: unorm 12 | 1536 | 1495 | 687 | 54% |
-| mixed planar: float 16, unorm 4, uint 20 | 5120 | 1768 | 770 | 56% |
-| **all** | 33920 | 24035 | 12383 | 48% |
-
-The noisy content again with each codec, and the speed of the C++ library on one core (`-O3 -march=native`, a 2.1 GHz Xeon):
-
-| Codec | Alone KiB | With filter KiB | Write MiB/s alone | Write MiB/s filter | Read MiB/s alone | Read MiB/s filter |
+| Noisy content, 1024 x 1024 | Raw KiB | zstd alone | predict + zstd | rANS | Automatic | Smaller than zstd alone |
 |---|---:|---:|---:|---:|---:|---:|
-| zstd | 24035 | 12383 | 312 | 114 | 804 | 176 |
-| lz4 | 28315 | 16305 | 1078 | 201 | 3155 | 183 |
-| deflate | 23041 | 12155 | 28 | 12 | 177 | 126 |
+| color: RGBA unorm 8 | 4096 | 2632 | 1219 | 1005 | 1005 | 62% |
+| radiance: RGB float 16 | 6144 | 5133 | 2541 | 2524 | 2524 | 51% |
+| depth: float 32 | 4096 | 3312 | 1599 | 1549 | 1549 | 53% |
+| normal: XYZ snorm 16 | 6144 | 5832 | 4129 | 3853 | 3853 | 34% |
+| object id: uint 20 | 2560 | 20 | 35 | 27 | 20 | 0% |
+| mask: uint 1 | 128 | 13 | 16 | 12 | 12 | 6% |
+| packed: RGB unorm 10, A uint 2 | 4096 | 3826 | 1402 | 1218 | 1218 | 68% |
+| sensor: unorm 12 | 1536 | 1495 | 687 | 681 | 681 | 54% |
+| mixed planar: float 16, unorm 4, uint 20 | 5120 | 1768 | 770 | 700 | 700 | 60% |
+| **all** | 33920 | 24035 | 12400 | 11574 | 11567 | 52% |
 
-lz4 behind the filter gives a smaller file than zstd alone. The write speed includes both encodings of each tile. A layer that sets `filter = Filter::Predict` skips the comparison and writes at about the speed of the codec. Tiles are independent. A program can filter and compress them on several threads.
+Both sets together, with the speed of the C++ library on one core (`-O3 -march=native`, a 2.1 GHz Xeon):
+
+| Coding | KiB | Write MiB/s | Read MiB/s |
+|---|---:|---:|---:|
+| zstd alone | 28597 | 505 | 1154 |
+| lz4 alone | 35323 | 1352 | 3264 |
+| predict + zstd | 15353 | 236 | 233 |
+| predict + lz4 | 21760 | 319 | 259 |
+| rANS | 14225 | 97 | 136 |
+| automatic with zstd | 13962 | 60 | 172 |
+
+The smaller codings cost speed. The automatic choice makes each candidate of each tile. It writes slowest. A layer that names its filter skips the comparison. The library runs on one core. Tiles are independent, and so are the blocks of a rANS tile.
+
+A program can spread them over several threads.
 
 By code in this repository: `cpp/gbuffer.hpp` renders the G-buffer and `cpp/content.hpp` makes the noisy content, both data sets are made. Neither is a capture from a real renderer. `make -C cpp bench` prints the tables. Speeds depend on the machine: read them as a ratio.
 
