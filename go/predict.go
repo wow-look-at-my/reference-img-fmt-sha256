@@ -1,6 +1,6 @@
 // The predict tile filter.
 
-package imgpazer
+package refimg
 
 import "math/bits"
 

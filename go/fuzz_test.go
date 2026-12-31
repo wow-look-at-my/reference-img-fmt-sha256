@@ -1,6 +1,6 @@
 // Tests of damaged files.
 
-package imgpazer
+package refimg
 
 import (
 	"bytes"
@@ -123,8 +123,8 @@ func FuzzPredictDecode(f *testing.F) {
 
 func FuzzReader(f *testing.F) {
 	for _, name := range []string{
-		"example.imgpazer", "sample.imgpazer", "sample-stored.imgpazer", "sample-predict.imgpazer", "sample-auto.imgpazer",
-		"cpp-deflate.imgpazer", "cpp-zstd.imgpazer", "cpp-lz4.imgpazer",
+		"example.refimg", "sample.refimg", "sample-stored.refimg", "sample-predict.refimg", "sample-auto.refimg",
+		"cpp-deflate.refimg", "cpp-zstd.refimg", "cpp-lz4.refimg",
 	} {
 		data := readFixture(f, name)
 		f.Add(data)

@@ -1,6 +1,6 @@
 // The conversion between raw samples and values.
 
-package imgpazer
+package refimg
 
 import "math"
 

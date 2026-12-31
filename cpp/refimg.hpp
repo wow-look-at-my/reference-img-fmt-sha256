@@ -1,8 +1,8 @@
-// imgpazer -- a layered image format on the binpazer container. See SPEC.md.
+// refimg -- a layered image format on the binpazer container. See SPEC.md.
 // It links the binpazer C core (binpazer.c) and does no file IO: the caller
 // gives the read, write and seek callbacks.
-#ifndef IMGPAZER_HPP
-#define IMGPAZER_HPP
+#ifndef REFIMG_HPP
+#define REFIMG_HPP
 
 #include "binpazer.hpp"
 
@@ -20,14 +20,14 @@
 #include <utility>
 #include <vector>
 
-namespace imgpazer {
+namespace refimg {
 
 inline constexpr uint16_t kVersionMajor = 1;
 inline constexpr uint16_t kVersionMinor = 0;
 
-inline constexpr binpazer::Guid kWriterGuid    = {{0x69, 0x6d, 0x67, 0x70, 0x61, 0x7a, 0x65, 0x72, 0, 0, 0, 0, 0, 0, 0, 0}};
-inline constexpr binpazer::Guid kDirectoryGuid = {{0x69, 0x6d, 0x67, 0x70, 0x61, 0x7a, 0x65, 0x72, 0, 0, 0, 0, 0, 0, 0, 1}};
-inline constexpr binpazer::Guid kTileGuid      = {{0x69, 0x6d, 0x67, 0x70, 0x61, 0x7a, 0x65, 0x72, 0, 0, 0, 0, 0, 0, 0, 2}};
+inline constexpr binpazer::Guid kWriterGuid    = {{0x72, 0x65, 0x66, 0x69, 0x6d, 0x67, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0}};
+inline constexpr binpazer::Guid kDirectoryGuid = {{0x72, 0x65, 0x66, 0x69, 0x6d, 0x67, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 1}};
+inline constexpr binpazer::Guid kTileGuid      = {{0x72, 0x65, 0x66, 0x69, 0x6d, 0x67, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 2}};
 
 // The type ids that the writer of this library gives both image blocks.
 inline constexpr uint16_t kDirectoryTypeId = 1;
@@ -1280,7 +1280,7 @@ inline Codecs binpazer_codecs() {
 
 struct WriterOptions {
 	binpazer::Guid writer_guid = kWriterGuid;
-	std::string    writer_name = "imgpazer";
+	std::string    writer_name = "reference-img-fmt";
 	// A CRC on each block. Clear it for a file whose tiles a shader writes.
 	bool crc = true;
 	uint16_t codec = 0;
@@ -1315,8 +1315,8 @@ public:
 	Writer(binpazer::WriteFn write, Image image, WriterOptions options = {}, binpazer::SeekFn seek = {})
 		: image_(std::move(image)), opt_(std::move(options)) {
 		for (Layer &l : image_.layers) {
-			l.tile_width = imgpazer::tile_width(l);
-			l.tile_height = imgpazer::tile_height(l);
+			l.tile_width = refimg::tile_width(l);
+			l.tile_height = refimg::tile_height(l);
 
 		}
 		std::string err = check_image(image_);
@@ -1664,7 +1664,7 @@ private:
 		}
 		entries_.resize(n);
 		if (r_.header_flags & BINPAZER_HEADER_FLAG_APPENDABLE) {
-			fatal(Status::Format, "an imgpazer file is not appendable");
+			fatal(Status::Format, "an refimg file is not appendable");
 			return;
 		}
 		// A file that lost its end still holds whole blocks, so the length in its header is the check.
@@ -1795,6 +1795,6 @@ private:
 	std::string                        error_;
 };
 
-} // namespace imgpazer
+} // namespace refimg
 
-#endif // IMGPAZER_HPP
+#endif // REFIMG_HPP

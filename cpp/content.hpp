@@ -1,9 +1,9 @@
 // Synthetic image content for the compression benchmark and its test: smooth structure, edges and noise
 // in the proportions of rendered and captured images. It is made from a hash, so every run gives the same bytes.
-#ifndef IMGPAZER_CONTENT_HPP
-#define IMGPAZER_CONTENT_HPP
+#ifndef REFIMG_CONTENT_HPP
+#define REFIMG_CONTENT_HPP
 
-#include "imgpazer.hpp"
+#include "refimg.hpp"
 
 #include <cmath>
 
@@ -44,13 +44,13 @@ inline double cloud(double x, double y, uint32_t seed) {
 
 struct Case {
 	const char          *name;
-	imgpazer::Layer      layer;
+	refimg::Layer      layer;
 	std::vector<uint8_t> data;
 };
 
-inline Case make(const char *name, uint32_t size, bool planar, std::vector<imgpazer::Channel> channels,
+inline Case make(const char *name, uint32_t size, bool planar, std::vector<refimg::Channel> channels,
                  const std::function<double(size_t channel, uint32_t x, uint32_t y)> &value) {
-	using namespace imgpazer;
+	using namespace refimg;
 	Case c;
 	c.name = name;
 	c.layer.name = name;
@@ -75,7 +75,7 @@ inline Case make(const char *name, uint32_t size, bool planar, std::vector<imgpa
 
 // One layer of each kind of content, `size` pixels on a side.
 inline std::vector<Case> cases(uint32_t size) {
-	using namespace imgpazer;
+	using namespace refimg;
 	using T = SampleType;
 	std::vector<Case> out;
 	double            s = 1.0 / 96.0;
@@ -140,4 +140,4 @@ inline std::vector<Case> cases(uint32_t size) {
 
 } // namespace content
 
-#endif // IMGPAZER_CONTENT_HPP
+#endif // REFIMG_CONTENT_HPP

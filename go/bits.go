@@ -1,6 +1,6 @@
 // bits.go holds BitMask.
 
-package imgpazer
+package refimg
 
 import "encoding/binary"
 

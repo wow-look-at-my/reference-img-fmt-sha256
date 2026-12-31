@@ -1,6 +1,6 @@
 // The file writer.
 
-package imgpazer
+package refimg
 
 import (
 	"bytes"
@@ -16,14 +16,14 @@ const maxTileTable = 0x1FFFFFFF
 // WriterOptions tunes a Writer. The zero value writes plain tiles with a CRC on each block.
 type WriterOptions struct {
 	WriterGUID binpazer.GUID // the zero value selects WriterGUID
-	WriterName string        // an empty name selects "imgpazer"
+	WriterName string        // an empty name selects "reference-img-fmt"
 	// NoCRC leaves the checksum out. Set it for a file whose tiles a shader writes.
 	NoCRC bool
 	// Codec is a binpazer codec id. Zero stores plain tiles with no envelope.
 	Codec uint16
 }
 
-// Writer writes one imgpazer file. It is not safe for concurrent use.
+// Writer writes one refimg file. It is not safe for concurrent use.
 type Writer struct {
 	image      Image
 	opt        WriterOptions
@@ -46,7 +46,7 @@ func NewWriter(w io.Writer, img Image, opt *WriterOptions) (*Writer, error) {
 		out.opt.WriterGUID = WriterGUID
 	}
 	if out.opt.WriterName == "" {
-		out.opt.WriterName = "imgpazer"
+		out.opt.WriterName = "reference-img-fmt"
 	}
 	for i := range out.image.Layers {
 		l := &out.image.Layers[i]
@@ -76,7 +76,7 @@ func NewWriter(w io.Writer, img Image, opt *WriterOptions) (*Writer, error) {
 		out.w, err = binpazer.NewWriter(w, out.opt.WriterGUID, out.opt.WriterName, defs)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("imgpazer: write the header: %w", err)
+		return nil, fmt.Errorf("refimg: write the header: %w", err)
 	}
 	return out, nil
 }
@@ -149,7 +149,7 @@ func (w *Writer) WriteTile(layer int, tx, ty uint32, data []byte) error {
 	}
 	written, err := w.putTile(l, g, data)
 	if err != nil {
-		return w.fail(fmt.Errorf("imgpazer: write a tile: %w", err))
+		return w.fail(fmt.Errorf("refimg: write a tile: %w", err))
 	}
 	*entry = written
 	return nil
@@ -283,10 +283,10 @@ func (w *Writer) Finish() error {
 		return w.fail(err)
 	}
 	if err := w.w.Block(DirectoryTypeID, w.blockFlags(), dir); err != nil {
-		return w.fail(fmt.Errorf("imgpazer: write the directory: %w", err))
+		return w.fail(fmt.Errorf("refimg: write the directory: %w", err))
 	}
 	if err := w.w.Finish(); err != nil {
-		return w.fail(fmt.Errorf("imgpazer: finish the file: %w", err))
+		return w.fail(fmt.Errorf("refimg: finish the file: %w", err))
 	}
 	w.finished = true
 	return nil

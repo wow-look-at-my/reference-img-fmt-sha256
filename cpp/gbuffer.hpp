@@ -1,7 +1,7 @@
 // A G-buffer of a small ray-cast scene, in the render target formats of a deferred renderer.
 // It gives the benchmark hard edges, analytic normals, perspective depth and flat regions, which noise does not.
-#ifndef IMGPAZER_GBUFFER_HPP
-#define IMGPAZER_GBUFFER_HPP
+#ifndef REFIMG_GBUFFER_HPP
+#define REFIMG_GBUFFER_HPP
 
 #include "content.hpp"
 
@@ -133,7 +133,7 @@ inline std::vector<Pixel> render(uint32_t w, uint32_t h) {
 
 // The render targets of the scene, one layer each.
 inline std::vector<content::Case> cases(uint32_t w, uint32_t h) {
-	using namespace imgpazer;
+	using namespace refimg;
 	using T = SampleType;
 	std::vector<Pixel> px = render(w, h);
 	struct Target {
@@ -193,4 +193,4 @@ inline std::vector<content::Case> cases(uint32_t w, uint32_t h) {
 
 } // namespace gbuffer
 
-#endif // IMGPAZER_GBUFFER_HPP
+#endif // REFIMG_GBUFFER_HPP

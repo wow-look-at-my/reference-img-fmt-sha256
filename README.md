@@ -1,6 +1,6 @@
 # reference-img-fmt
 
-**imgpazer** -- an image format in the spirit of OpenEXR, without its floor on sample formats. A file holds any number of named layers. A layer holds any number of named channels, and each channel selects its own type and its own width, down to a single bit.
+**reference-img-fmt** -- an image format in the spirit of OpenEXR, without its floor on sample formats. A file holds any number of named layers. A layer holds any number of named channels, and each channel selects its own type and its own width, down to a single bit.
 
 See **[SPEC.md](./SPEC.md)** for the format. The file is a [binpazer](https://github.com/wow-look-at-my/bin-file-fmt) container, so every binpazer tool walks it.
 
@@ -29,9 +29,6 @@ A codec such as zstd sees bytes. It does not know that a pixel looks like its ne
 
 It is lossless. It works on every sample type and width. A writer turns it on when the tiles get a codec. A layer can turn it off.
 
-File size with zstd, with and without the filter:
-
-| Content, 1024 x 1024 | Raw KiB | zstd alone | predict + zstd | Smaller by |
 The filter does not win on every tile. Flat data and channels that change together can pack better as plain bytes. So the choice is per tile: with a codec, the writer encodes each tile both ways and keeps the smaller block. The result is never larger than the codec alone.
 
 A G-buffer of a ray-cast scene, in render target formats, with that per-tile choice:
@@ -56,24 +53,6 @@ Content with noise in it, as a camera or a path tracer gives:
 | radiance: RGB float 16 | 6144 | 5133 | 2541 | 50% |
 | depth: float 32 | 4096 | 3312 | 1599 | 52% |
 | normal: XYZ snorm 16 | 6144 | 5832 | 4129 | 29% |
-| object id: uint 20 | 2560 | 20 | 35 | -73% |
-| mask: uint 1 | 128 | 13 | 16 | -17% |
-| packed: RGB unorm 10, A uint 2 | 4096 | 3826 | 1402 | 63% |
-| sensor: unorm 12 | 1536 | 1495 | 687 | 54% |
-| mixed planar: float 16, unorm 4, uint 20 | 5120 | 1768 | 770 | 56% |
-| **all** | 33920 | 24035 | 12400 | 48% |
-
-The same content with each codec, and the speed of the C++ library on one core (`-O3 -march=native`, a 2.1 GHz Xeon):
-
-| Codec | Alone KiB | With predict KiB | Write MiB/s alone | Write MiB/s predict | Read MiB/s alone | Read MiB/s predict |
-|---|---:|---:|---:|---:|---:|---:|
-| zstd | 24035 | 12400 | 321 | 178 | 821 | 173 |
-| lz4 | 28315 | 16309 | 1139 | 259 | 3326 | 187 |
-| deflate | 23041 | 12162 | 28 | 23 | 175 | 123 |
-
-lz4 behind the filter gives a smaller file than zstd alone. Tiles are independent. A program can filter and compress them on several threads.
-
-The content is synthetic: smooth structure, edges and noise from `cpp/content.hpp`. `make -C cpp bench` prints both tables. Speeds are for one core and depend on the machine: read them as a ratio. Flat data such as an id map or a mask is tiny with or without the filter. The codec alone does a little better there, so such a layer can set `filter = Filter::None`.
 | object id: uint 20 | 2560 | 20 | 20 | 0% |
 | mask: uint 1 | 128 | 13 | 13 | 0% |
 | packed: RGB unorm 10, A uint 2 | 4096 | 3826 | 1402 | 63% |
@@ -108,8 +87,8 @@ All CPU implementations write byte-identical files. Each one checks its writer a
 ## C++
 
 ```cpp
-#include "imgpazer.hpp"
-using namespace imgpazer;
+#include "refimg.hpp"
+using namespace refimg;
 
 Image img;
 img.width = 1920;
@@ -139,7 +118,6 @@ double red = to_double(r.image().layers[0].channels[0], g.get(data.data(), 0, x,
 
 ```cpp
 WriterOptions opt;
-opt.codec = binpazer::codec::Zstd;            // the predict filter comes with it
 opt.codec = binpazer::codec::Zstd;            // each tile takes the filter when it helps
 opt.codecs = binpazer_codecs();
 Writer w(file.writer(), img, opt, file.seeker());
@@ -149,38 +127,37 @@ Build with `-O3`. The filter is plain loops that the compiler turns into vector 
 
 ## GPU
 
-`gpu/imgpazer.glsl` reads a file through an array of 32-bit words. Upload the file as it is, define one macro, and paste the library into the shader:
+`gpu/refimg.glsl` reads a file through an array of 32-bit words. Upload the file as it is, define one macro, and paste the library into the shader:
 
 ```glsl
 layout(std430, binding = 0) readonly buffer File { uint words[]; } file;
-#define IPZ_WORD(i) file.words[i]
-#include "imgpazer.glsl"
+#define REFIMG_WORD(i) file.words[i]
+#include "refimg.glsl"
 
-IpzImage   img = ipz_open(directory_offset / 4u);   // Reader::directory_offset()
-IpzLayer   L   = ipz_layer(img, 0u);
-IpzChannel C   = ipz_channel(L, 3u);
+RefimgImage   img = refimg_open(directory_offset / 4u);   // Reader::directory_offset()
+RefimgLayer   L   = refimg_layer(img, 0u);
+RefimgChannel C   = refimg_channel(L, 3u);
 uvec2 raw;                                           // low word, high word
-uint status = ipz_sample(L, C, pixel, raw);
-float value = ipz_to_float(C, raw);
+uint status = refimg_sample(L, C, pixel, raw);
+float value = refimg_to_float(C, raw);
 ```
 
-With `IPZ_ENCODE`, `ipz_encode_word` builds one word of tile data per invocation, so a compute shader writes a tile with no data race. The host first writes the file with the tiles present and zero, then the shader fills them. `IPZ_FP64` adds the double conversions.
+With `REFIMG_ENCODE`, `refimg_encode_word` builds one word of tile data per invocation, so a compute shader writes a tile with no data race. The host first writes the file with the tiles present and zero, then the shader fills them. `REFIMG_FP64` adds the double conversions.
 
 A shader reads tiles that have no Compression Envelope. It reports any other tile with a status code and never guesses.
 
 ## Go
 
 ```go
-opt := &imgpazer.WriterOptions{Codec: binpazer.CodecZstd}  // the predict filter comes with it
-opt := &imgpazer.WriterOptions{Codec: binpazer.CodecZstd}  // each tile takes the filter when it helps
-w, _ := imgpazer.NewWriter(f, img, opt)          // f is an io.Writer, and an io.Seeker when it can be
+opt := &refimg.WriterOptions{Codec: binpazer.CodecZstd}  // each tile takes the filter when it helps
+w, _ := refimg.NewWriter(f, img, opt)          // f is an io.Writer, and an io.Seeker when it can be
 w.WriteLayer(0, pixels, true)
 w.Finish()
 
-r, _ := imgpazer.NewReader(ra, size, nil)        // an io.ReaderAt: a file, an mmap, a bytes.Reader
+r, _ := refimg.NewReader(ra, size, nil)        // an io.ReaderAt: a file, an mmap, a bytes.Reader
 data, _ := r.ReadLayer(0)
-g := imgpazer.NewGrid(&r.Image().Layers[0], 1920, 1080)
-red := imgpazer.ToFloat64(r.Image().Layers[0].Channels[0], g.Get(data, 0, x, y))
+g := refimg.NewGrid(&r.Image().Layers[0], 1920, 1080)
+red := refimg.ToFloat64(r.Image().Layers[0].Channels[0], g.Get(data, 0, x, y))
 ```
 
 ## Tests

@@ -1,6 +1,6 @@
 // The decoding of compressed tiles.
 
-package imgpazer
+package refimg
 
 import (
 	"bytes"
@@ -74,7 +74,7 @@ func decodeEnvelope(payload []byte, size uint64) ([]byte, error) {
 		codec, ok = binpazer.LookupCodecGUID(c.CodecGUID)
 	}
 	if !ok {
-		return nil, fmt.Errorf("imgpazer: tile block: codec %d: %w", c.CodecID, binpazer.ErrCodecUnavailable)
+		return nil, fmt.Errorf("refimg: tile block: codec %d: %w", c.CodecID, binpazer.ErrCodecUnavailable)
 	}
 	if c.CodecID == binpazer.CodecLZ4 && !wholeLZ4Frame(body, size) {
 		return nil, malformed("the tile is not one whole LZ4 frame")

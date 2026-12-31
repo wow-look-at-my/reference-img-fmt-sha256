@@ -1,6 +1,6 @@
 // The recipe of the shared fixtures, and the helpers of every test.
 
-package imgpazer
+package refimg
 
 import (
 	"bytes"
@@ -92,7 +92,7 @@ func sampleImage(filter Filter) Image {
 		Width:  16,
 		Height: 12,
 		Attributes: []Attribute{
-			StringAttr("title", "imgpazer sample"),
+			StringAttr("title", "refimg sample"),
 			F64Attr("gamma", 2.2),
 			U64Attr("frame", 7),
 			I64Attr("offset", -3, 4),

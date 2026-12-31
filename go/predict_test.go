@@ -1,6 +1,6 @@
 // Tests of the predict filter.
 
-package imgpazer
+package refimg
 
 import (
 	"bytes"

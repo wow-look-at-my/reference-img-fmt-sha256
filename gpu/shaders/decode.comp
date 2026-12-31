@@ -21,13 +21,13 @@ layout(std140, binding = 2) uniform Params {
 	uint unused;
 } params;
 
-#define IPZ_WORD(i) file.words[i]
-#include "imgpazer.glsl"
+#define REFIMG_WORD(i) file.words[i]
+#include "refimg.glsl"
 
 void main() {
-	IpzImage img = ipz_open(params.directory);
-	IpzLayer L = ipz_layer(img, params.layer);
-	IpzChannel C = ipz_channel(L, params.channel);
+	RefimgImage img = refimg_open(params.directory);
+	RefimgLayer L = refimg_layer(img, params.layer);
+	RefimgChannel C = refimg_channel(L, params.channel);
 	uvec2 p = gl_GlobalInvocationID.xy;
 	if (p == uvec2(0u)) {
 		uvec2 outside;
@@ -45,15 +45,15 @@ void main() {
 		result.words[11] = C.status;
 		result.words[12] = C.type;
 		result.words[13] = C.bits;
-		result.words[14] = ipz_sample(L, C, ivec2(-1, 0), outside);
-		result.words[15] = uint(ipz_to_int(C, C.fill));
+		result.words[14] = refimg_sample(L, C, ivec2(-1, 0), outside);
+		result.words[15] = uint(refimg_to_int(C, C.fill));
 	}
-	if (C.status != IPZ_OK || p.x >= L.size.x || p.y >= L.size.y) return;
+	if (C.status != REFIMG_OK || p.x >= L.size.x || p.y >= L.size.y) return;
 	uvec2 raw;
-	uint status = ipz_sample(L, C, ivec2(p), raw);
+	uint status = refimg_sample(L, C, ivec2(p), raw);
 	uint at = 16u + 4u * (p.y * L.size.x + p.x);
 	result.words[at] = status;
 	result.words[at + 1u] = raw.x;
 	result.words[at + 2u] = raw.y;
-	result.words[at + 3u] = floatBitsToUint(ipz_to_float(C, raw));
+	result.words[at + 3u] = floatBitsToUint(refimg_to_float(C, raw));
 }

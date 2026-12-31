@@ -1,6 +1,6 @@
 // Round trips of random images.
 
-package imgpazer
+package refimg
 
 import (
 	"bytes"
