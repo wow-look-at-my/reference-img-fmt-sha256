@@ -64,11 +64,63 @@ func decodeEnvelope(payload []byte, size uint64) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("imgpazer: tile block: codec %d: %w", c.CodecID, binpazer.ErrCodecUnavailable)
 	}
+	if c.CodecID == binpazer.CodecLZ4 && !wholeLZ4Frame(body, size) {
+		return nil, malformed("the tile is not one whole LZ4 frame")
+	}
 	out := make([]byte, size)
 	if err := decodeExact(codec, out, body); err != nil {
 		return nil, malformed("codec %d did not decode the tile: %w", c.CodecID, err)
 	}
 	return out, nil
+}
+
+const (
+	lz4Magic       = 0x184D2204
+	lz4DictID      = 1 << 0
+	lz4Checksum    = 1 << 2
+	lz4ContentSize = 1 << 3
+	lz4BlockSums   = 1 << 4
+)
+
+// wholeLZ4Frame walks the blocks of an LZ4 frame and reports whether the frame
+// has its end mark and fills p exactly. The LZ4 decoder needs this help: it
+// accepts a frame with no end mark, and more frames after the first.
+func wholeLZ4Frame(p []byte, size uint64) bool {
+	total, at := uint64(len(p)), uint64(7)
+	if total < at || binary.LittleEndian.Uint32(p) != lz4Magic {
+		return false
+	}
+	flags := p[4]
+	if flags&lz4ContentSize != 0 {
+		if total < 14 {
+			return false
+		}
+		if want := binary.LittleEndian.Uint64(p[6:]); want != 0 && want != size {
+			return false
+		}
+		at += 8
+	}
+	if flags&lz4DictID != 0 {
+		at += 4
+	}
+	for {
+		if at+4 > total {
+			return false
+		}
+		block := binary.LittleEndian.Uint32(p[at:])
+		at += 4
+		if block == 0 {
+			break
+		}
+		at += uint64(block & 0x7FFFFFFF) // the top bit marks a block that is not compressed
+		if flags&lz4BlockSums != 0 {
+			at += 4
+		}
+	}
+	if flags&lz4Checksum != 0 {
+		at += 4
+	}
+	return at == total
 }
 
 // decodeExact fills out from a codec stream. The stream must end after the last
