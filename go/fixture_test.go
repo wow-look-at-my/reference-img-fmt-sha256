@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	maskLayer  = 2
-	hdrLayer   = 4
-	aliasLayer = 7
+	maskLayer   = 2
+	hdrLayer    = 4
+	aliasLayer  = 7
+	paddedLayer = 8
 )
 
 func splitmix64(x uint64) uint64 {
@@ -81,13 +82,13 @@ func fixtureSample(c Channel, layer, channel int, x, y uint32) uint64 {
 	return splitmix64(key) & BitMask(uint(c.Bits))
 }
 
-func sampleImage() Image {
+func sampleImage(filter Filter) Image {
 	mask := Layer{Name: "mask", X: 4, Y: 2, Width: 7, Height: 5, Channels: []Channel{{Name: "m", Type: UInt, Bits: 1}}}
 	alias := mask
 	alias.Name = "alias"
 	alias.X = 0
 	alias.Y = 0
-	return Image{
+	img := Image{
 		Width:  16,
 		Height: 12,
 		Attributes: []Attribute{
@@ -142,8 +143,14 @@ func sampleImage() Image {
 			},
 			{Name: "empty", Channels: []Channel{{Name: "x", Type: UInt, Bits: 8}}},
 			alias,
+			// Most of each pixel is unused, so the predict filter gives the smaller tile with any codec.
+			{Name: "padded", Width: 6, Height: 4, Channels: []Channel{{Name: "v", Type: UInt, Bits: 12}, {Type: Pad, Bits: 20}}},
 		},
 	}
+	for i := range img.Layers {
+		img.Layers[i].Filter = filter
+	}
+	return img
 }
 
 // layerData is the packed data of a whole fixture layer. In hdr, each tile
@@ -172,9 +179,9 @@ func layerData(img *Image, li int) []byte {
 	return data
 }
 
-func writeSampleTo(t testing.TB, out io.Writer, opt *WriterOptions) {
+func writeSampleTo(t testing.TB, out io.Writer, opt *WriterOptions, filter Filter) {
 	t.Helper()
-	img := sampleImage()
+	img := sampleImage(filter)
 	w, err := NewWriter(out, img, opt)
 	require.NoError(t, err)
 	for li := range img.Layers {
@@ -187,10 +194,10 @@ func writeSampleTo(t testing.TB, out io.Writer, opt *WriterOptions) {
 	require.NoError(t, w.Finish())
 }
 
-func writeSample(t testing.TB, codec uint16) []byte {
+func writeSample(t testing.TB, codec uint16, filter Filter) []byte {
 	t.Helper()
 	f := &memFile{}
-	writeSampleTo(t, f, &WriterOptions{Codec: codec})
+	writeSampleTo(t, f, &WriterOptions{Codec: codec}, filter)
 	return f.bytes
 }
 
@@ -248,6 +255,7 @@ func requireSameImage(t testing.TB, want, got *Image) {
 		requireSameAttrs(t, x.Attributes, y.Attributes)
 		x.Attributes, y.Attributes = nil, nil
 		x.TileWidth, x.TileHeight = x.TileSize()
+		x.Filter = FilterAuto // a file does not hold the policy
 		require.Equal(t, x, y)
 	}
 }

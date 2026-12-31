@@ -97,9 +97,13 @@ func CheckImage(img *Image) error {
 		if err := checkChannels(l.Channels, who); err != nil {
 			return err
 		}
+		if l.Filter > FilterPredict {
+			return invalid("%s: the %v is not known", who, l.Filter)
+		}
 		if l.Width != 0 && l.Height != 0 {
 			tw, th := l.TileSize()
-			if NewGrid(l, min(l.Width, tw), min(l.Height, th)).Size() > math.MaxUint32 {
+			w, h := min(l.Width, tw), min(l.Height, th)
+			if NewGrid(l, w, h).Size() > math.MaxUint32 || PredictSize(l, w, h) > math.MaxUint32 {
 				return invalid("%s: a tile is too large, use a smaller tile size", who)
 			}
 		}

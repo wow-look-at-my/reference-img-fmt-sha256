@@ -17,6 +17,14 @@ const (
 	envelopeGUIDSize  = 32
 )
 
+// buildEnvelope puts the Compression Envelope of a registry codec before the codec bytes.
+func buildEnvelope(codec uint16, size int, body []byte) []byte {
+	out := make([]byte, envelopeFixedSize, envelopeFixedSize+len(body))
+	binary.LittleEndian.PutUint16(out, codec)
+	binary.LittleEndian.PutUint64(out[8:], uint64(size))
+	return append(out, body...)
+}
+
 // parseEnvelope splits a compressed payload into its Compression Envelope and the codec bytes.
 func parseEnvelope(payload []byte) (binpazer.Compression, []byte, error) {
 	var c binpazer.Compression
@@ -50,6 +58,10 @@ func decodeEnvelope(payload []byte, size uint64) ([]byte, error) {
 	// This check comes before the codec runs, so a hostile length costs nothing.
 	if c.UncompressedLen != size {
 		return nil, malformed("a tile decodes to %d bytes and needs %d", c.UncompressedLen, size)
+	}
+	// A tile of pad channels alone filters to no bytes, and a codec has nothing to decode.
+	if size == 0 {
+		return []byte{}, nil
 	}
 	if c.CodecID == binpazer.CodecStored {
 		if c.StoredLen != size {

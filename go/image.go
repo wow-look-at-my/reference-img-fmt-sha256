@@ -5,6 +5,7 @@ package imgpazer
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 
 	binpazer "github.com/wow-look-at-my/bin-file-fmt/go"
@@ -129,6 +130,43 @@ func (a Attribute) I64s() []int64 {
 
 func (a Attribute) F64s() []float64 { return fromWords(a.Value, math.Float64frombits) }
 
+// A tile table entry is a block offset with the filter of the tile in its low bits.
+const (
+	entryFilterBits uint64 = 7
+	entryPredict    uint64 = 1
+)
+
+func entryOffset(entry uint64) uint64 { return entry &^ entryFilterBits }
+
+func entryFilter(entry uint64) Filter {
+	if entry&entryFilterBits == entryPredict {
+		return FilterPredict
+	}
+	return FilterNone
+}
+
+// Filter says how tile data is rewritten before the codec.
+type Filter uint32
+
+const (
+	// FilterAuto is a policy for a writer. With a codec, each tile takes the smaller of its encodings.
+	FilterAuto Filter = iota
+	FilterNone
+	FilterPredict
+)
+
+func (f Filter) String() string {
+	switch f {
+	case FilterAuto:
+		return "auto"
+	case FilterNone:
+		return "none"
+	case FilterPredict:
+		return "predict"
+	}
+	return fmt.Sprintf("filter %d", uint32(f))
+}
+
 // Layer is a named grid of pixels at a position on the canvas.
 type Layer struct {
 	Name          string
@@ -137,8 +175,10 @@ type Layer struct {
 	// A zero tile size means that the layer is not tiled.
 	TileWidth, TileHeight uint32
 	Planar                bool
-	Channels              []Channel
-	Attributes            []Attribute
+	// Filter is the policy of a writer. A file holds the filter of each tile, so a reader leaves this at zero.
+	Filter     Filter
+	Channels   []Channel
+	Attributes []Attribute
 }
 
 // Image describes the canvas and every layer. It holds no pixels.

@@ -164,10 +164,11 @@ func (d *directoryParser) tileTable(off uint32, count uint64) ([]uint64, error) 
 	}
 	out := make([]uint64, count)
 	for i := range out {
-		out[i] = d.u64(uint64(off) + uint64(i)*8)
-		if out[i]%8 != 0 {
-			return nil, malformed("tile table: an entry is not a multiple of 8")
+		entry := d.u64(uint64(off) + uint64(i)*8)
+		if entry&entryFilterBits > entryPredict || (entry != 0 && entryOffset(entry) == 0) {
+			return nil, malformed("tile table: an entry has an unknown filter or no offset")
 		}
+		out[i] = entry
 	}
 	return out, nil
 }

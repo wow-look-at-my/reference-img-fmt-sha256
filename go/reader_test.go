@@ -63,6 +63,11 @@ func TestTileBlockErrors(t *testing.T) {
 	})
 	_, err := readFirstTile(t, directory)
 	require.ErrorIs(t, err, ErrFormat, "the entry names the directory")
+	_, err = readFirstTile(t, patchedFile(t, func(d []byte) []byte {
+		d[tiles] |= byte(entryPredict)
+		return d
+	}))
+	require.ErrorIs(t, err, ErrFormat, "the entry gives a plain block the predict filter")
 	_, err = readFirstTile(t, patchedFile(t, put64(tiles, 72)))
 	require.ErrorIs(t, err, ErrFormat, "the entry names the Block Type Table")
 	_, err = readFirstTile(t, smallFile(t, critical, []byte{1, 2, 3}, critical, 1))
@@ -253,7 +258,7 @@ func (d *flakyDisk) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func TestReaderRecoversFromAnInputError(t *testing.T) {
-	d := &flakyDisk{data: writeSample(t, 0)}
+	d := &flakyDisk{data: writeSample(t, 0, FilterNone)}
 	r, err := NewReader(d, int64(len(d.data)), nil)
 	require.NoError(t, err)
 	d.broken = true
@@ -263,7 +268,7 @@ func TestReaderRecoversFromAnInputError(t *testing.T) {
 	d.broken = false
 	got, err := r.ReadLayer(0)
 	require.NoError(t, err)
-	img := sampleImage()
+	img := sampleImage(FilterNone)
 	assert.Equal(t, layerData(&img, 0), got)
 }
 

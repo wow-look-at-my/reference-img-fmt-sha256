@@ -4,11 +4,11 @@ package imgpazer
 
 import (
 	"bytes"
-	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	binpazer "github.com/wow-look-at-my/bin-file-fmt/go"
 )
 
 const smallAlloc = 1 << 16
@@ -30,33 +30,42 @@ func readAll(data []byte) ([][]byte, error) {
 	return layers, err
 }
 
-// Every prefix that cuts a tile or the directory is an error. The Block Index and
-// the footer are only recommended, so a cut at a block boundary after the
-// directory leaves a whole image behind. The C++ reader accepts the same prefixes.
+// damageOptions gives plain tiles and predict-filtered tiles, each with and without a CRC.
+var damageOptions = []WriterOptions{
+	{NoCRC: true},
+	{NoCRC: false},
+	{NoCRC: true, Codec: binpazer.CodecStored},
+	{NoCRC: false, Codec: binpazer.CodecStored},
+}
+
+func damageFilter(opt WriterOptions) Filter {
+	if opt.Codec == 0 {
+		return FilterNone
+	}
+	return FilterPredict
+}
+
+// The header holds the file length, so every proper prefix is an error.
 func TestTruncation(t *testing.T) {
-	for _, noCRC := range []bool{false, true} {
+	for _, opt := range damageOptions {
 		f := &memFile{}
-		writeSampleTo(t, f, &WriterOptions{NoCRC: noCRC})
-		good := f.bytes
-		want, err := readAll(good)
+		writeSampleTo(t, f, &opt, damageFilter(opt))
+		_, err := readAll(f.bytes)
 		require.NoError(t, err)
-		index := int(binary.LittleEndian.Uint64(good[len(good)-16:]))
-		var accepted []int
-		for n := range good {
-			got, err := readAll(good[:n])
-			if err == nil {
-				accepted = append(accepted, n)
-				require.Equal(t, want, got)
-			}
+		for n := range f.bytes {
+			_, err := readAll(f.bytes[:n])
+			require.Error(t, err, "cut at %d", n)
 		}
-		assert.Equal(t, []int{index, len(good) - 16, len(good) - 8}, accepted)
+		_, err = readAll(append(bytes.Clone(f.bytes), 0))
+		require.ErrorIs(t, err, ErrFormat, "a byte follows the file")
 	}
 }
 
 func TestBitFlips(t *testing.T) {
-	for _, noCRC := range []bool{false, true} {
+	for _, opt := range damageOptions {
+		noCRC := opt.NoCRC
 		f := &memFile{}
-		writeSampleTo(t, f, &WriterOptions{NoCRC: noCRC})
+		writeSampleTo(t, f, &opt, damageFilter(opt))
 		rng := testRand{6}
 		survived := 0
 		for round := 0; round < 6000; round++ {
@@ -73,9 +82,48 @@ func TestBitFlips(t *testing.T) {
 	}
 }
 
+// fuzzLayers covers each row path of the filter.
+func fuzzLayers() []Layer {
+	return []Layer{
+		{Width: 5, Height: 3, Channels: []Channel{{Type: UInt, Bits: 8}}},
+		{Width: 5, Height: 3, Channels: []Channel{{Type: SNorm, Bits: 13}, {Type: Pad, Bits: 3}}},
+		{Width: 3, Height: 4, Planar: true, Channels: []Channel{{Type: Float, Bits: 32}, {Type: UInt, Bits: 1}}},
+		{Width: 2, Height: 2, Channels: []Channel{{Type: SInt, Bits: 64}, {Type: UInt, Bits: 63}}},
+		{Width: 0, Height: 3, Channels: []Channel{{Type: UInt, Bits: 9}}},
+	}
+}
+
+func FuzzPredictDecode(f *testing.F) {
+	layers := fuzzLayers()
+	rng := testRand{7}
+	for i := range layers {
+		l := &layers[i]
+		g := NewGrid(l, l.Width, l.Height)
+		data := make([]byte, g.Size())
+		rng.fill(data)
+		coded := PredictEncode(l, g, data)
+		noise := make([]byte, len(coded))
+		rng.fill(noise)
+		noisy := append(bytes.Clone(coded[:l.Height]), noise[l.Height:]...)
+		for _, in := range [][]byte{coded, coded[:len(coded)-1], noise, noisy, make([]byte, len(coded))} {
+			f.Add(uint8(i), in)
+		}
+	}
+	f.Fuzz(func(t *testing.T, which uint8, in []byte) {
+		l := &layers[int(which)%len(layers)]
+		g := NewGrid(l, l.Width, l.Height)
+		out, back := make([]byte, g.Size()), make([]byte, g.Size())
+		if !PredictDecode(l, g, in, out) {
+			return
+		}
+		require.True(t, PredictDecode(l, g, PredictEncode(l, g, out), back))
+		require.Equal(t, out, back)
+	})
+}
+
 func FuzzReader(f *testing.F) {
 	for _, name := range []string{
-		"example.imgpazer", "sample.imgpazer", "sample-stored.imgpazer",
+		"example.imgpazer", "sample.imgpazer", "sample-stored.imgpazer", "sample-predict.imgpazer", "sample-auto.imgpazer",
 		"cpp-deflate.imgpazer", "cpp-zstd.imgpazer", "cpp-lz4.imgpazer",
 	} {
 		data := readFixture(f, name)
