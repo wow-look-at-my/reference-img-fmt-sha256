@@ -104,6 +104,7 @@ func NewReader(ra io.ReaderAt, size int64, opt *ReaderOptions) (*Reader, error) 
 		}
 		return nil, r.containerError("binpazer header", err)
 	}
+	r.in.err = nil // the search for a footer ignores its failures
 	payload, err := r.readDirectory()
 	if err != nil {
 		return nil, err
