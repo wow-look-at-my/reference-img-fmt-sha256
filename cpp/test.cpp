@@ -815,6 +815,25 @@ void test_reader_errors() {
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 4); })) == Status::Format);
 	CHECK(tile_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 1); })) == Status::Format);
 	CHECK(tile_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 2); })) == Status::Format);
+
+	// A file with no length in its header still has a footer and a Block Index. A reader that knows the input size uses them,
+	// so damage gives the same result as in the file with a length.
+	const std::vector<uint8_t>       example = fixture::write_example();
+	const std::pair<size_t, uint8_t> damage[] = {{223, 0x7F}, {399, 0x7F}, {425, 0x77}, {437, 0x01}, {440, 0x80}};
+	auto                             no_length = [](std::vector<uint8_t> bytes) {
+		for (size_t i = 32; i < 40; ++i) bytes[i] = 0xFF;
+		return bytes;
+	};
+	CHECK(tile_status(no_length(example)) == Status::Ok);
+	for (const auto &d : damage) {
+		std::vector<uint8_t> bad = example;
+		bad[d.first] = d.second;
+		CHECK(open_status(bad) == open_status(no_length(bad)));
+		CHECK(tile_status(bad) == tile_status(no_length(bad)));
+	}
+	std::vector<uint8_t> entry = example;
+	entry[425] = 0x77;
+	CHECK(open_status(no_length(entry)) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 1 << 20); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, uint64_t(1) << 60); })) == Status::Format);
 	// The entry names the directory block and not a tile block.

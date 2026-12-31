@@ -2203,6 +2203,23 @@ private:
 			fatal(Status::Format, "an refimg file is not appendable");
 			return;
 		}
+		// A file from a stream has no length in its header, and the binpazer C core then does not look for the footer.
+		// This reader knows the input size, so it finds the footer and the Block Index itself, as SPEC.md asks.
+		if (r_.file_length == BINPAZER_FILE_LENGTH_UNKNOWN && opt_.input_size >= 16) {
+			uint8_t  footer[16];
+			uint64_t at = opt_.input_size - 16;
+			if (io_.seek(at) && io_.read(footer, 16) == 16 && std::memcmp(footer + 8, "rezapnib", 8) == 0 &&
+			    detail::get_u64(footer) % 8 == 0 && detail::get_u64(footer) < at) {
+				r_.index_offset = detail::get_u64(footer);
+				r_.has_index = 1;
+				r_.blocks_end = at;
+			}
+			// The core goes on from the place where it stopped.
+			if (!io_.seek(r_.offset)) {
+				fatal(Status::Io, "binpazer footer: the input does not seek");
+				return;
+			}
+		}
 		// A file that lost its end still holds whole blocks, so the length in its header is the check.
 		if (opt_.input_size != 0 && r_.file_length != BINPAZER_FILE_LENGTH_UNKNOWN && r_.file_length != opt_.input_size) {
 			fatal(Status::Format, "the file length in the header is not the size of the input");
