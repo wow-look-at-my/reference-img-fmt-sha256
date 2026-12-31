@@ -13,10 +13,48 @@ See **[SPEC.md](./SPEC.md)** for the format. The file is a [binpazer](https://gi
 | sample widths | 1 to 64 bits for the integer and normalized types |
 | packing | interleaved pixels or one plane per channel, bit-exact with no byte floor |
 | sparse data | a layer is a grid of tiles, and a tile that is absent reads as a fill value |
-| compression | per tile, with every codec binpazer has |
+| compression | per tile: a filter that predicts each sample from its neighbors, then any codec binpazer has |
 | attributes | named bytes, text and number arrays on the file and on each layer |
 
 A layer with one `uint` channel of 1 bit is a mask at one bit per pixel.
+
+## Compression
+
+A codec such as zstd sees bytes. It does not know that a pixel looks like its neighbors, or that the low bits of a float are noise. The high bits are not. The **predict filter** tells it. Before the codec runs, the filter:
+
+- takes each channel on its own, whatever the packing of the layer is,
+- maps floats and signed samples to integers that keep the order of the values,
+- replaces each sample with its difference from a prediction, with the best of several predictors for each row,
+- splits the differences into byte planes, so the quiet high bytes sit together.
+
+It is lossless. It works on every sample type and width. A writer turns it on when the tiles get a codec. A layer can turn it off.
+
+File size with zstd, with and without the filter:
+
+| Content, 1024 x 1024 | Raw KiB | zstd alone | predict + zstd | Smaller by |
+|---|---:|---:|---:|---:|
+| color: RGBA unorm 8 | 4096 | 2632 | 1219 | 54% |
+| radiance: RGB float 16 | 6144 | 5133 | 2541 | 50% |
+| depth: float 32 | 4096 | 3312 | 1599 | 52% |
+| normal: XYZ snorm 16 | 6144 | 5832 | 4129 | 29% |
+| object id: uint 20 | 2560 | 20 | 35 | -73% |
+| mask: uint 1 | 128 | 13 | 16 | -17% |
+| packed: RGB unorm 10, A uint 2 | 4096 | 3826 | 1402 | 63% |
+| sensor: unorm 12 | 1536 | 1495 | 687 | 54% |
+| mixed planar: float 16, unorm 4, uint 20 | 5120 | 1768 | 770 | 56% |
+| **all** | 33920 | 24035 | 12400 | 48% |
+
+The same content with each codec, and the speed of the C++ library on one core (`-O3 -march=native`, a 2.1 GHz Xeon):
+
+| Codec | Alone KiB | With predict KiB | Write MiB/s alone | Write MiB/s predict | Read MiB/s alone | Read MiB/s predict |
+|---|---:|---:|---:|---:|---:|---:|
+| zstd | 24035 | 12400 | 321 | 178 | 821 | 173 |
+| lz4 | 28315 | 16309 | 1139 | 259 | 3326 | 187 |
+| deflate | 23041 | 12162 | 28 | 23 | 175 | 123 |
+
+lz4 behind the filter gives a smaller file than zstd alone. Tiles are independent. A program can filter and compress them on several threads.
+
+The content is synthetic: smooth structure, edges and noise from `cpp/content.hpp`. `make -C cpp bench` prints both tables. Speeds are for one core and depend on the machine: read them as a ratio. Flat data such as an id map or a mask is tiny with or without the filter. The codec alone does a little better there, so such a layer can set `filter = Filter::None`.
 
 ## Implementations
 
@@ -60,7 +98,16 @@ Grid g(r.image().layers[0], 1920, 1080);
 double red = to_double(r.image().layers[0].channels[0], g.get(data.data(), 0, x, y));
 ```
 
-`Grid` gives the bit position of every sample, `to_double` and `from_double` convert a raw sample, and `write_tile` and `read_tile` move one tile at a time. Compile with `-I` for `bin-file-fmt/c` and `bin-file-fmt/cpp`, and link `binpazer.c`. A program that compresses also links `binpazer_codec.c` and passes `binpazer_codecs()` in its options.
+`Grid` gives the bit position of every sample, `to_double` and `from_double` convert a raw sample, and `write_tile` and `read_tile` move one tile at a time. Compile with `-I` for `bin-file-fmt/c` and `bin-file-fmt/cpp`, and link `binpazer.c`. A program that compresses also links `binpazer_codec.c` and passes `binpazer_codecs()` in its options:
+
+```cpp
+WriterOptions opt;
+opt.codec = binpazer::codec::Zstd;            // the predict filter comes with it
+opt.codecs = binpazer_codecs();
+Writer w(file.writer(), img, opt, file.seeker());
+```
+
+Build with `-O3`. The filter is plain loops that the compiler turns into vector code at that level.
 
 ## GPU
 
@@ -86,7 +133,8 @@ A shader reads tiles that have no Compression Envelope. It reports any other til
 ## Go
 
 ```go
-w, _ := imgpazer.NewWriter(f, img, nil)          // f is an io.Writer, and an io.Seeker when it can be
+opt := &imgpazer.WriterOptions{Codec: binpazer.CodecZstd}  // the predict filter comes with it
+w, _ := imgpazer.NewWriter(f, img, opt)          // f is an io.Writer, and an io.Seeker when it can be
 w.WriteLayer(0, pixels, true)
 w.Finish()
 
@@ -102,6 +150,7 @@ red := imgpazer.ToFloat64(r.Image().Layers[0].Channels[0], g.Get(data, 0, x, y))
 make -C cpp test        # core suite, then the codec suite
 make -C cpp test-san    # the same suites under ASan and UBSan
 make -C gpu test        # GLSL on Mesa llvmpipe, and the Vulkan GLSL compile check
+make -C cpp bench       # size and speed of the predict filter with each codec
 cd go && go-toolchain   # vet, tests, coverage gate
 ```
 
