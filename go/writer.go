@@ -25,12 +25,12 @@ type WriterOptions struct {
 
 // Writer writes one imgpazer file. It is not safe for concurrent use.
 type Writer struct {
-	image    Image
-	opt      WriterOptions
-	w        *binpazer.Writer
-	tiles    [][]uint64
-	err      error // the first failure of the output; it stops the writer
-	finished bool
+	image      Image
+	opt        WriterOptions
+	w          *binpazer.Writer
+	tiles      [][]uint64
+	err        error // the first failure of the output; it stops the writer
+	finished   bool
 	compressed bool // the container knows that the file holds a compressed block
 }
 

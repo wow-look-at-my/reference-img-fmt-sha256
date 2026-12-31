@@ -177,8 +177,8 @@ type Layer struct {
 	Planar                bool
 	// Filter is the policy of a writer. A file holds the filter of each tile, so a reader leaves this at zero.
 	Filter     Filter
-	Channels              []Channel
-	Attributes            []Attribute
+	Channels   []Channel
+	Attributes []Attribute
 }
 
 // Image describes the canvas and every layer. It holds no pixels.
