@@ -1,0 +1,53 @@
+// Test shader: decodes one channel of one rANS tile, one stream in each invocation. The harness adds the #version line.
+#ifdef VULKAN
+#extension GL_GOOGLE_include_directive : require
+#endif
+
+layout(local_size_x = 2, local_size_y = 2) in;
+
+layout(std430, binding = 0) readonly buffer File {
+	uint words[];
+} file;
+
+// The status of the tile, a flag for a tile that is present, the status of each stream, then each raw sample.
+layout(std430, binding = 1) buffer Result {
+	uint words[];
+} result;
+
+layout(std140, binding = 2) uniform Params {
+	uint directory;
+	uint layer;
+	uint channel;
+	uint tile; // x in the low half, y in the high half
+} params;
+
+const uint kStreams = 2u;
+const uint kPixels = 66u;
+
+uint layer_width;
+
+#define REFIMG_WORD(i) file.words[i]
+#define REFIMG_RANS
+#include "refimg.glsl"
+
+void refimg_store(uint channel, ivec2 p, uvec2 raw) {
+	uint at = kPixels + 2u * (uint(p.y) * layer_width + uint(p.x));
+	result.words[at] = raw.x;
+	result.words[at + 1u] = raw.y;
+}
+
+void main() {
+	RefimgImage   img = refimg_open(params.directory);
+	RefimgLayer   L = refimg_layer(img, params.layer);
+	RefimgChannel C = refimg_channel(L, params.channel);
+	RefimgTile    T = refimg_rans_tile(L, uvec2(params.tile & 0xFFFFu, params.tile >> 16u));
+	uvec2         block = gl_GlobalInvocationID.xy;
+	if (block == uvec2(0u)) {
+		result.words[0] = T.status;
+		result.words[1] = T.present ? 1u : 0u;
+	}
+	uvec2 blocks = refimg_rans_blocks(T);
+	if (T.status != REFIMG_OK || !T.present || any(greaterThanEqual(block, blocks))) return;
+	layer_width = L.size.x;
+	result.words[kStreams + block.y * blocks.x + block.x] = refimg_rans_stream(L, C, T, block);
+}

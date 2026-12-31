@@ -78,6 +78,7 @@ func TestSampleMatchesTheFixtures(t *testing.T) {
 		{"sample-stored.refimg", binpazer.CodecStored, FilterNone},
 		{"sample-predict.refimg", binpazer.CodecStored, FilterPredict},
 		{"sample-auto.refimg", binpazer.CodecStored, FilterAuto},
+		{"sample-rans.refimg", 0, FilterRans},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			file := writeSample(t, tc.codec, tc.filter)

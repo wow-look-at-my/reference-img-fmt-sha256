@@ -266,7 +266,6 @@ void test_decode(Gpu &gpu, const std::string &testdata) {
 		gpu.free_buffer(file);
 	}
 
-	// Filter::Rans (filter 2) is also reported as encoded.
 	bytes = fixture::write_sample(0, Filter::Rans);
 	Reader rans(bytes.data(), bytes.size());
 	CHECK(rans.ok());
@@ -508,6 +507,117 @@ void test_fp64(Gpu &gpu) {
 
 } // namespace
 
+// Decodes each rANS tile of a file on the GPU, one stream in each invocation, and compares with the C++ reader.
+void check_rans_file(Gpu &gpu, const std::vector<uint8_t> &bytes) {
+	const size_t kHead = 66;
+	Reader       r(bytes.data(), bytes.size());
+	CHECK(r.ok());
+	if (!r.ok()) return;
+	GLuint       file = gpu.buffer(to_words(bytes));
+	const Image &img = r.image();
+	for (size_t li = 0; li < img.layers.size(); ++li) {
+		const Layer &l = img.layers[li];
+		if (l.width == 0 || l.height == 0) continue;
+		std::vector<uint8_t> data;
+		CHECK(r.read_layer(li, data) == Status::Ok);
+		Grid g(l, l.width, l.height);
+		for (size_t c = 0; c < l.channels.size(); ++c) {
+			if (l.channels[c].type == SampleType::Pad) continue;
+			size_t words = kHead + size_t(2) * l.width * l.height;
+			GLuint out = gpu.buffer(std::vector<uint32_t>(words, 0xDEADBEEF));
+			for (uint32_t ty = 0; ty < tiles_y(l); ++ty) {
+				for (uint32_t tx = 0; tx < tiles_x(l); ++tx) {
+					Rect     rect = tile_rect(l, tx, ty);
+					uint32_t bx = (rect.width + 63) / 64, by = (rect.height + 63) / 64;
+					bool     absent = r.tile_offset(li, tx, ty) == 0;
+					gpu.run(gpu.program("rans.comp"), file, out, uint32_t(r.directory_offset() / 4), uint32_t(li), uint32_t(c),
+					        tx | ty << 16, (bx + 1) / 2, (by + 1) / 2);
+					std::vector<uint32_t> head = gpu.read(out, kHead);
+					CHECK_EQ(head[0], 0u);
+					CHECK_EQ(head[1], absent ? 0u : 1u);
+					for (uint32_t i = 0; !absent && i < bx * by; ++i) CHECK_EQ(head[2 + i], 0u);
+				}
+			}
+			std::vector<uint32_t> got = gpu.read(out, words);
+			size_t                bad = 0;
+			for (uint32_t y = 0; y < l.height; ++y) {
+				for (uint32_t x = 0; x < l.width; ++x) {
+					const uint32_t *p = &got[kHead + 2 * (size_t(y) * l.width + x)];
+					bool            absent = r.tile_offset(li, x / tile_width(l), y / tile_height(l)) == 0;
+					uint64_t        want = absent ? 0xDEADBEEFDEADBEEFull : g.get(data.data(), c, x, y);
+					if ((uint64_t(p[1]) << 32 | p[0]) != want) ++bad;
+				}
+			}
+			CHECK_EQ(bad, size_t(0));
+			gpu.free_buffer(out);
+		}
+	}
+	gpu.free_buffer(file);
+}
+
+void test_rans(Gpu &gpu, const std::string &testdata) {
+	if (!gpu.program("rans.comp")) return;
+	check_rans_file(gpu, read_file(testdata + "/sample-rans.refimg"));
+	check_rans_file(gpu, read_file(testdata + "/blocks-rans.refimg"));
+
+	// A layer with several blocks in a tile, edge blocks, an absent tile, and each width of sample.
+	using T = SampleType;
+	Image img;
+	Layer l;
+	l.name = "big";
+	l.width = 150;
+	l.height = 100;
+	l.tile_width = 136;
+	l.tile_height = 70;
+	l.filter = Filter::Rans;
+	l.channels = {{"a", T::UNorm, 8, false, 0},  {"z", T::Float, 32, false, 0}, {"s", T::SInt, 12, false, 0},
+	              {"", T::Pad, 3, false, 0},     {"w", T::UInt, 64, false, 7},  {"h", T::Float, 16, false, 0},
+	              {"u", T::UFloat, 11, false, 0}, {"m", T::UInt, 1, false, 0},   {"n", T::SNorm, 33, false, 0}};
+	img.width = l.width;
+	img.height = l.height;
+	img.layers = {l};
+	Grid                 g(l, l.width, l.height);
+	std::vector<uint8_t> data(size_t(g.size()));
+	for (uint32_t y = 0; y < l.height; ++y) {
+		for (uint32_t x = 0; x < l.width; ++x) {
+			uint64_t noise = fixture::splitmix64(uint64_t(y) * 1000 + x);
+			double   smooth = std::sin(x * 0.07) * std::cos(y * 0.05);
+			g.set(data.data(), 0, x, y, (x * 2 + y + (noise & 3)) & 0xFF);
+			g.set(data.data(), 1, x, y, from_double(l.channels[1], smooth * 40.0 - 3.0));
+			g.set(data.data(), 2, x, y, from_double(l.channels[2], std::floor(smooth * 900.0)));
+			g.set(data.data(), 4, x, y, (x % 37 == 0 ? noise : uint64_t(x) << 40 | y));
+			g.set(data.data(), 5, x, y, from_double(l.channels[5], smooth));
+			g.set(data.data(), 6, x, y, from_double(l.channels[6], 2.0 + smooth));
+			g.set(data.data(), 7, x, y, (x / 9 + y / 7) & 1);
+			g.set(data.data(), 8, x, y, from_double(l.channels[8], smooth * 0.9));
+		}
+	}
+	MemoryFile f;
+	Writer     w(f.writer(), img, {}, f.seeker());
+	// The last tile stays absent.
+	for (uint32_t ty = 0; ty < 2; ++ty) {
+		for (uint32_t tx = 0; tx < 2 - ty; ++tx) {
+			Rect                 rect = tile_rect(l, tx, ty);
+			Grid                 tg(l, rect.width, rect.height);
+			std::vector<uint8_t> tile(size_t(tg.size()));
+			copy_region(tg, tile.data(), 0, 0, g, data.data(), rect.x, rect.y, rect.width, rect.height);
+			CHECK(w.write_tile(0, tx, ty, tile.data(), tile.size()) == Status::Ok);
+		}
+	}
+	CHECK(w.finish() == Status::Ok);
+	check_rans_file(gpu, f.bytes);
+
+	// A tile with no filter is not a rANS tile.
+	std::vector<uint8_t> plain = read_file(testdata + "/sample.refimg");
+	Reader               r(plain.data(), plain.size());
+	GLuint               file = gpu.buffer(to_words(plain));
+	GLuint               out = gpu.buffer(std::vector<uint32_t>(66, 0xDEADBEEF));
+	gpu.run(gpu.program("rans.comp"), file, out, uint32_t(r.directory_offset() / 4), 0, 0, 0, 1, 1);
+	CHECK_EQ(gpu.read(out, 66)[0], kErrEncoded);
+	gpu.free_buffer(out);
+	gpu.free_buffer(file);
+}
+
 int main(int argc, char **argv) {
 	if (argc != 3) {
 		std::fprintf(stderr, "usage: test_gpu <gpu directory> <testdata directory>\n");
@@ -528,6 +638,7 @@ int main(int argc, char **argv) {
 		}
 		std::printf("%s on %s\n", dialect.name, reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
 		test_decode(gpu, argv[2]);
+		test_rans(gpu, argv[2]);
 		test_encode(gpu);
 		test_convert(gpu);
 		if (!dialect.es) test_fp64(gpu);

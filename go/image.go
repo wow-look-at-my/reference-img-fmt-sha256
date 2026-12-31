@@ -13,9 +13,8 @@ import (
 
 // The version of the Image Directory that this package writes.
 const (
-	VersionMajor     uint16 = 1
-	VersionMinor     uint16 = 0
-	VersionMinorRans uint16 = 1
+	VersionMajor uint16 = 1
+	VersionMinor uint16 = 0
 )
 
 // The type ids that Writer gives the image blocks.
@@ -146,9 +145,8 @@ func entryFilter(entry uint64) Filter {
 		return FilterPredict
 	case entryRans:
 		return FilterRans
-	default:
-		return FilterNone
 	}
+	return FilterNone
 }
 
 // Filter says how tile data is rewritten before the codec.

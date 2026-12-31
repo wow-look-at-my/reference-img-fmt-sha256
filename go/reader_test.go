@@ -68,6 +68,11 @@ func TestTileBlockErrors(t *testing.T) {
 		return d
 	}))
 	require.ErrorIs(t, err, ErrFormat, "the entry gives a plain block the predict filter")
+	_, err = readFirstTile(t, patchedFile(t, func(d []byte) []byte {
+		d[tiles] |= byte(entryRans)
+		return d
+	}))
+	require.ErrorIs(t, err, ErrFormat, "the entry gives a plain block the rANS filter")
 	_, err = readFirstTile(t, patchedFile(t, put64(tiles, 80)))
 	require.ErrorIs(t, err, ErrFormat, "the entry names the Block Type Table")
 	_, err = readFirstTile(t, smallFile(t, critical, []byte{1, 2, 3}, critical, 1))
@@ -233,6 +238,38 @@ func TestFilesThatAreNotImages(t *testing.T) {
 	put16(80, 9)(file)
 	_, err = openBytes(file, nil)
 	assert.ErrorIs(t, err, ErrFormat, "the first block is not the Block Type Table")
+}
+
+// A reader that knows the size of the input finds the footer of a file with no
+// length in its header. The same damage gives the same result in both files.
+func TestIndexOfAFileWithNoLength(t *testing.T) {
+	sized := writeExample(t)
+	streamed := put64(32, uint64(binpazer.FileLengthUnknown))(bytes.Clone(sized))
+	for _, tc := range []struct {
+		name       string
+		at         int
+		value      byte
+		open, read error
+	}{
+		{"no damage", 226, 0, nil, nil},
+		{"length of the tile block", 223, 0x7F, nil, ErrFormat},
+		{"length of the index block", 399, 0x7F, nil, nil},
+		{"type of the directory entry", 425, 0x77, ErrFormat, nil},
+		{"offset of the directory entry", 437, 1, binpazer.ErrTruncated, nil},
+		{"index offset in the footer", 440, 0x80, binpazer.ErrTruncated, nil},
+	} {
+		for _, file := range [][]byte{sized, streamed} {
+			bad := bytes.Clone(file)
+			bad[tc.at] = tc.value
+			r, err := openBytes(bad, nil)
+			require.ErrorIs(t, err, tc.open, tc.name)
+			if tc.open != nil {
+				continue
+			}
+			_, err = r.ReadTile(0, 0, 0)
+			require.ErrorIs(t, err, tc.read, tc.name)
+		}
+	}
 }
 
 func TestReaderInput(t *testing.T) {

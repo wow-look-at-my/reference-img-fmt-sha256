@@ -193,6 +193,61 @@ inline std::vector<uint8_t> write_example() {
 	return file.bytes;
 }
 
+// A layer with several rANS blocks in a tile, blocks at each edge, and samples of each width.
+inline refimg::Image blocks_image() {
+	using namespace refimg;
+	using T = SampleType;
+	Image img;
+	Layer l;
+	l.name = "blocks";
+	l.width = 150;
+	l.height = 100;
+	l.tile_width = 136;
+	l.tile_height = 70;
+	l.filter = Filter::Rans;
+	l.channels = {{"a", T::UNorm, 8, false, 0}, {"z", T::Float, 32, false, 0}, {"s", T::SInt, 12, false, 0},
+	              {"", T::Pad, 3, false, 0},    {"w", T::UInt, 64, false, 7},  {"h", T::Float, 16, false, 0},
+	              {"m", T::UInt, 1, false, 0},  {"n", T::SNorm, 33, false, 0}};
+	img.width = l.width;
+	img.height = l.height;
+	img.layers = {l};
+	return img;
+}
+
+// The raw sample of a channel of the blocks layer: a ramp with some noise, made from integers alone.
+inline uint64_t blocks_sample(const refimg::Channel &c, size_t channel, uint32_t x, uint32_t y) {
+	if (c.type == refimg::SampleType::Pad) return 0;
+	uint64_t noise = splitmix64((uint64_t(channel) << 32) | (uint64_t(y) << 16) | x);
+	uint64_t ramp = uint64_t(x) * (channel + 2) + uint64_t(y) * 3 + (noise & 3);
+	// A few samples take each bit from the noise, so each token and each count of raw bits occurs.
+	uint64_t v = (noise >> 8) % 29 == 0 ? splitmix64(noise) : ramp << (c.bits / 3);
+	return v & refimg::bit_mask(c.bits);
+}
+
+inline std::vector<uint8_t> blocks_data(const refimg::Image &img) {
+	using namespace refimg;
+	const Layer         &l = img.layers[0];
+	Grid                 g(l, l.width, l.height);
+	std::vector<uint8_t> data(size_t(g.size()));
+	for (uint32_t y = 0; y < l.height; ++y)
+		for (uint32_t x = 0; x < l.width; ++x)
+			for (size_t c = 0; c < l.channels.size(); ++c) g.set(data.data(), c, x, y, blocks_sample(l.channels[c], c, x, y));
+	return data;
+}
+
+// The blocks image with each tile under the rANS filter.
+inline std::vector<uint8_t> write_blocks() {
+	using namespace refimg;
+	Image                img = blocks_image();
+	std::vector<uint8_t> data = blocks_data(img);
+	MemoryFile           file;
+	Writer               w(file.writer(), img, {}, file.seeker());
+	w.write_layer(0, data.data(), data.size());
+	w.finish();
+	if (!w.ok()) return {};
+	return file.bytes;
+}
+
 } // namespace fixture
 
 #endif // REFIMG_FIXTURE_HPP
