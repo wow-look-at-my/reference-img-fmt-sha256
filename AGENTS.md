@@ -10,7 +10,7 @@ A change to writer bytes changes every writer and the fixtures in one commit: `m
 
 | Fixture | Written by | Checked how |
 |---|---|---|
-| `example.refimg`, `sample*.refimg` and `blocks-rans.refimg` | `cpp/gen.cpp` | each writer reproduces the bytes |
+| each fixture with no language in its name | `cpp/gen.cpp` | each writer reproduces the bytes |
 | `cpp-*.refimg` | `cpp/gen.cpp`, with the system codec libraries | Go decodes them |
 | `go-*.refimg` | the Go tests, with `REFIMG_UPDATE_GOLDEN=1` | C++ decodes them |
 
