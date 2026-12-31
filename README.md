@@ -49,26 +49,7 @@ A G-buffer of a ray-cast scene, in render target formats. "Automatic" is that pe
 
 Content with noise in it, as a camera or a path tracer gives:
 
-<<<<<<< HEAD
-| Content, 1024 x 1024 | Raw KiB | zstd alone | filter + zstd | Smaller by |
-|---|---:|---:|---:|---:|
-| color: RGBA unorm 8 | 4096 | 2632 | 1219 | 54% |
-| radiance: RGB float 16 | 6144 | 5133 | 2541 | 50% |
-| depth: float 32 | 4096 | 3312 | 1599 | 52% |
-| normal: XYZ snorm 16 | 6144 | 5832 | 4129 | 29% |
-| object id: uint 20 | 2560 | 20 | 20 | 0% |
-| mask: uint 1 | 128 | 13 | 13 | 0% |
-| packed: RGB unorm 10, A uint 2 | 4096 | 3826 | 1402 | 63% |
-| sensor: unorm 12 | 1536 | 1495 | 687 | 54% |
-| mixed planar: float 16, unorm 4, uint 20 | 5120 | 1768 | 770 | 56% |
-| **all** | 33920 | 24035 | 12383 | 48% |
-
-The noisy content with each codec, and the speed of the C++ library on one core (`-O3 -march=native`, a 2.1 GHz Xeon):
-
-| Codec | Alone KiB | With filter KiB | Write MiB/s alone | Write MiB/s filter | Read MiB/s alone | Read MiB/s filter |
-=======
 | Noisy content, 1024 x 1024 | Raw KiB | zstd alone | predict + zstd | rANS | Automatic | Smaller than zstd alone |
->>>>>>> origin/master
 |---|---:|---:|---:|---:|---:|---:|
 | color: RGBA unorm 8 | 4096 | 2632 | 1219 | 1005 | 1005 | 62% |
 | radiance: RGB float 16 | 6144 | 5133 | 2541 | 2524 | 2524 | 51% |
@@ -81,9 +62,6 @@ The noisy content with each codec, and the speed of the C++ library on one core 
 | mixed planar: float 16, unorm 4, uint 20 | 5120 | 1768 | 770 | 700 | 700 | 60% |
 | **all** | 33920 | 24035 | 12400 | 11574 | 11567 | 52% |
 
-<<<<<<< HEAD
-lz4 behind the filter gives a smaller file than zstd alone. The write speed includes both encodings of each tile. A layer that sets `filter = Filter::Predict` skips the comparison and writes faster. Tiles are independent. A program can filter and compress them on several threads.
-=======
 Both sets together, with the speed of the C++ library on one core (`-O3 -march=native`, a 2.1 GHz Xeon):
 
 | Coding | KiB | Write MiB/s | Read MiB/s |
@@ -98,7 +76,6 @@ Both sets together, with the speed of the C++ library on one core (`-O3 -march=n
 The smaller codings cost speed. The automatic choice makes each candidate of each tile. It writes slowest. A layer that names its filter skips the comparison. The library runs on one core. Tiles are independent, and so are the blocks of a rANS tile.
 
 A program can spread them over several threads.
->>>>>>> origin/master
 
 The data is synthetic. `cpp/gbuffer.hpp` renders the G-buffer and `cpp/content.hpp` makes the noisy content. Neither is a capture from a real renderer. `make -C cpp bench` prints the tables. Speeds depend on the machine: read them as a ratio.
 

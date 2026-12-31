@@ -125,12 +125,8 @@ private:
 enum class Filter : uint32_t {
 	None    = 0,
 	Predict = 1,
-<<<<<<< HEAD
-	// For a writer: with a codec, each tile takes the smaller of its encodings. A file never holds this value.
-=======
 	Rans    = 2,
 	// For a writer: with a codec, each tile takes the smallest of its encodings. A file never holds this value.
->>>>>>> origin/master
 	Auto = 0xFFFFFFFF,
 };
 
