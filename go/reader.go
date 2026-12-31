@@ -209,9 +209,12 @@ func (r *Reader) ReadTile(layer int, tx, ty uint32) ([]byte, error) {
 	filter := r.TileFilter(layer, tx, ty)
 	stored := StoredSize(l, g, filter)
 	most := max(g.Size(), stored)
-	if filter == FilterPredict {
-		// A decoder can hold whole rows of words, and every reader refuses the same files.
+	switch filter { // a decoder can hold whole rows of words, and every reader refuses the same files
+	case FilterPredict:
 		most = max(most, uint64(g.Width())*predictRowBytes)
+	case FilterRans:
+		most = max(most, uint64(g.Width())*ransColumnBytes)
+		stored = anySize
 	}
 	if most > r.maxAlloc {
 		return nil, fmt.Errorf("%w: the tile needs %d bytes", ErrLimit, most)
@@ -221,11 +224,15 @@ func (r *Reader) ReadTile(layer int, tx, ty uint32) ([]byte, error) {
 		return FillData(l, g), nil
 	}
 	data, err := r.readBlock(at, stored)
-	if err != nil || filter != FilterPredict {
+	if err != nil || filter == FilterNone {
 		return data, err
 	}
 	out := make([]byte, g.Size())
-	if !PredictDecode(l, g, data, out) {
+	if filter == FilterRans {
+		if !RansDecode(l, g, data, out) {
+			return nil, malformed("a tile has rANS data that SPEC.md does not allow")
+		}
+	} else if !PredictDecode(l, g, data, out) {
 		return nil, malformed("a tile has a predictor that SPEC.md does not list")
 	}
 	return out, nil
@@ -258,6 +265,9 @@ func (r *Reader) ReadLayer(layer int) ([]byte, error) {
 	return out, nil
 }
 
+// anySize lets a tile block give its own length.
+const anySize = TooLarge
+
 // readBlock returns the logical payload of a tile block, which must have this size.
 func (r *Reader) readBlock(at, size uint64) ([]byte, error) {
 	b, err := r.blockAt("tile block", at)
@@ -271,7 +281,7 @@ func (r *Reader) readBlock(at, size uint64) ([]byte, error) {
 		return nil, malformed("a tile block is in large mode")
 	}
 	compressed := b.Flags&binpazer.FlagCompressed != 0
-	if !compressed && b.PayloadLen != size {
+	if !compressed && size != anySize && b.PayloadLen != size {
 		return nil, malformed("a tile block has %d bytes and needs %d", b.PayloadLen, size)
 	}
 	if b.PayloadLen > r.maxAlloc {
@@ -283,6 +293,15 @@ func (r *Reader) readBlock(at, size uint64) ([]byte, error) {
 	}
 	if !compressed {
 		return payload, nil
+	}
+	if size == anySize {
+		c, _, err := parseEnvelope(payload)
+		if err != nil {
+			return nil, err
+		}
+		if size = c.UncompressedLen; size > r.maxAlloc {
+			return nil, fmt.Errorf("%w: a tile decodes to %d bytes", ErrLimit, size)
+		}
 	}
 	return decodeEnvelope(payload, size)
 }

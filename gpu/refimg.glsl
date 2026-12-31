@@ -277,7 +277,7 @@ uint refimg_data_size(RefimgLayer L, uvec2 size) {
 	return total;
 }
 
-RefimgTile refimg_tile(RefimgLayer L, uvec2 t) {
+RefimgTile refimg_tile_with(RefimgLayer L, uvec2 t, uint filter_id) {
 	RefimgTile T;
 	T.status = L.status;
 	T.present = false;
@@ -302,27 +302,35 @@ RefimgTile refimg_tile(RefimgLayer L, uvec2 t) {
 	if (at == 0u) return T;
 	uint used = at & 7u;
 	at &= ~7u;
-	if (used > 1u || at == 0u) {
+	if (used > 2u || at == 0u) {
 		T.status = REFIMG_ERR_FORMAT;
 		return T;
 	}
 	uint block = at >> 2u;
 	uint flags = REFIMG_WORD(block) >> 16u;
-	if ((flags & 0x14u) != 0u || used != 0u) {
+	if ((flags & 0x14u) != 0u || used != filter_id) {
 		T.status = REFIMG_ERR_ENCODED;
 		return T;
 	}
+	// A rANS tile has no fixed length, so `bytes` becomes the length of its block.
+	uint length = REFIMG_WORD(block + 1u);
+	if (filter_id != 0u) T.bytes = length;
 	if (T.bytes >= REFIMG_MAX_TILE_BYTES) {
 		T.status = REFIMG_ERR_TOO_LARGE;
 		return T;
 	}
-	if (REFIMG_WORD(block + 1u) != T.bytes) {
+	if (length != T.bytes) {
 		T.status = REFIMG_ERR_FORMAT;
 		return T;
 	}
 	T.present = true;
 	T.data = block + 2u;
 	return T;
+}
+
+// Finds a tile to sample in place: a tile with no filter and no envelope.
+RefimgTile refimg_tile(RefimgLayer L, uvec2 t) {
+	return refimg_tile_with(L, t, 0u);
 }
 
 RefimgRun refimg_run(RefimgLayer L, RefimgChannel C, RefimgTile T) {
@@ -678,5 +686,210 @@ uint refimg_encode_word(RefimgLayer L, RefimgTile T, uint word_index) {
 }
 
 #endif // REFIMG_ENCODE
+
+// ---- rANS tiles ----
+
+#ifdef REFIMG_RANS
+
+const uint REFIMG_RANS_BLOCK = 64u;
+
+// The caller defines this. It gets each sample that refimg_rans_stream decodes: a channel, a layer pixel, a raw sample.
+void refimg_store(uint channel, ivec2 p, uvec2 raw);
+
+// Finds a tile with the rANS filter and no envelope. `bytes` is the length of its filtered data.
+RefimgTile refimg_rans_tile(RefimgLayer L, uvec2 t) {
+	return refimg_tile_with(L, t, 2u);
+}
+
+// The count of blocks of a tile in each direction. Each block of each channel that is not pad is one stream.
+uvec2 refimg_rans_blocks(RefimgTile T) {
+	return (T.size + (REFIMG_RANS_BLOCK - 1u)) / REFIMG_RANS_BLOCK;
+}
+
+// Reads a u16 or a u32 of the filtered data. `at` is an even byte offset.
+uint refimg_rans_u16(uint data, uint at) {
+	return (REFIMG_WORD(data + (at >> 2u)) >> ((at & 2u) << 3u)) & 0xFFFFu;
+}
+
+uint refimg_rans_u32(uint data, uint at) {
+	uint word = data + (at >> 2u);
+	if ((at & 2u) == 0u) return REFIMG_WORD(word);
+	return (REFIMG_WORD(word) >> 16u) | (REFIMG_WORD(word + 1u) << 16u);
+}
+
+uvec2 refimg_add64(uvec2 a, uvec2 b) {
+	uint lo = a.x + b.x;
+	return uvec2(lo, a.y + b.y + (lo < a.x ? 1u : 0u));
+}
+
+bool refimg_less64(uvec2 a, uvec2 b) {
+	return a.y < b.y || (a.y == b.y && a.x < b.x);
+}
+
+// Shifts left by less than the width of the pair.
+uvec2 refimg_shl64(uvec2 v, uint s) {
+	if (s == 0u) return v;
+	if (s >= 32u) return uvec2(0u, v.x << (s - 32u));
+	return uvec2(v.x << s, (v.y << s) | (v.x >> (32u - s)));
+}
+
+void refimg_rans_renorm(uint data, inout uint x, inout uint pos) {
+	if (x < 0x8000u) {
+		x = (x << 16u) | refimg_rans_u16(data, pos);
+		pos += 2u;
+	}
+}
+
+uint refimg_rans_bits(uint data, inout uint x, inout uint pos, uint k) {
+	uint shift = 11u - k;
+	uint slot = x & 2047u;
+	x = ((x >> 11u) << shift) + (slot & ((1u << shift) - 1u));
+	refimg_rans_renorm(data, x, pos);
+	return slot >> shift;
+}
+
+// Takes one token. `table` is the byte offset of a table: its count, then the end of each token.
+uint refimg_rans_token(uint data, uint table, inout uint x, inout uint pos) {
+	uint slot = x & 2047u;
+	uint lo = 0u;
+	uint hi = refimg_rans_u16(data, table);
+	hi = hi == 0u ? 0u : hi - 1u;
+	for (int i = 0; i < 8 && lo < hi; ++i) {
+		uint mid = (lo + hi) >> 1u;
+		if (refimg_rans_u16(data, table + 2u + 2u * mid) <= slot) {
+			lo = mid + 1u;
+		} else {
+			hi = mid;
+		}
+	}
+	uint start = lo == 0u ? 0u : refimg_rans_u16(data, table + 2u * lo);
+	uint end = refimg_rans_u16(data, table + 2u + 2u * lo);
+	x = (end - start) * (x >> 11u) + slot - start;
+	refimg_rans_renorm(data, x, pos);
+	return lo;
+}
+
+// Reads n bits of the raw bits of a stream, n at most one u16. Bit `at` of the bits counts back from `stop`.
+uint refimg_rans_raw(uint data, uint stop, uint at, uint n) {
+	uint word = stop - 2u * ((at >> 4u) + 1u);
+	uint low = at & 15u;
+	uint v = refimg_rans_u16(data, word) >> low;
+	if (low + n > 16u) v |= refimg_rans_u16(data, word - 2u) << (16u - low);
+	return v & ((1u << n) - 1u);
+}
+
+uvec2 refimg_rans_gradient(uvec2 a, uvec2 b, uvec2 c, uvec2 mask) {
+	bool  ab = refimg_less64(a, b);
+	uvec2 lo = ab ? a : b;
+	uvec2 hi = ab ? b : a;
+	if (!refimg_less64(c, hi)) return lo;
+	if (!refimg_less64(lo, c)) return hi;
+	return refimg_add64(refimg_add64(a, b), refimg_neg(c)) & mask;
+}
+
+// Decodes one stream: block `block` of channel C of a rANS tile. Each sample goes to refimg_store.
+// A stream reads nothing outside its block, so one invocation decodes one stream.
+uint refimg_rans_stream(RefimgLayer L, RefimgChannel C, RefimgTile T, uvec2 block) {
+	if (C.status != REFIMG_OK) return C.status;
+	if (T.status != REFIMG_OK) return T.status;
+	uvec2 blocks = refimg_rans_blocks(T);
+	if (!T.present || C.type == REFIMG_PAD || any(greaterThanEqual(block, blocks))) return REFIMG_ERR_RANGE;
+	uint data = T.data;
+
+	// The section of the channel follows one section for each channel before it that is not pad.
+	uint coded = 0u;
+	for (uint i = 0u; i < C.index; ++i) {
+		if (refimg_channel_type(L, i) != REFIMG_PAD) ++coded;
+	}
+	uint section = refimg_rans_u32(data, 4u * coded);
+	uint stream = block.y * blocks.x + block.x;
+	uint table[16];
+	uint next = section + 4u * (blocks.x * blocks.y + 1u);
+	for (int k = 0; k < 16; ++k) {
+		table[k] = next;
+		next += 2u + 2u * refimg_rans_u16(data, next);
+	}
+	uint pos = section + refimg_rans_u32(data, section + 4u * stream);
+	uint stop = section + refimg_rans_u32(data, section + 4u * stream + 4u);
+	uint x = refimg_rans_u32(data, pos);
+	pos += 4u;
+
+	uvec2 origin = block * REFIMG_RANS_BLOCK;
+	uvec2 size = min(uvec2(REFIMG_RANS_BLOCK), T.size - origin);
+	uvec2 mask = refimg_mask(C.bits);
+	uvec2 top = refimg_shl64(uvec2(1u, 0u), C.bits - 1u);
+	bool  is_float = C.type == REFIMG_FLOAT;
+	bool  is_signed = C.type == REFIMG_SINT || C.type == REFIMG_SNORM;
+	uint  predictor = refimg_rans_bits(data, x, pos, 2u);
+	uint  raw_at = 0u;
+
+	// The keys and the tokens of the row above. A row replaces them from the left to the right.
+	uvec2 key[64];
+	uint  token[64];
+	for (uint y = 0u; y < size.y; ++y) {
+		uvec2 left = uvec2(0u);
+		uvec2 corner = uvec2(0u);
+		uint  token_left = 0u;
+		uint  token_corner = 0u;
+		for (uint col = 0u; col < size.x; ++col) {
+			uint c = token_left;
+			if (y != 0u) {
+				uint u = token[col];
+				uint ul = col == 0u ? u : token_corner;
+				uint ur = col + 1u < size.x ? token[col + 1u] : u;
+				c = max(u, (ul + ur + 1u) >> 1u);
+				token_corner = u;
+			}
+			uint context = c < 8u ? c >> 1u : min(15u, 4u + ((c - 8u) >> 2u));
+			uint t = refimg_rans_token(data, table[context], x, pos);
+			uvec2 z = uvec2(t, 0u);
+			if (t >= 16u) {
+				uint  n = 4u + ((t - 16u) >> 1u);
+				uint  rest = n - 1u;
+				uint  at = 0u;
+				uvec2 raw = uvec2(0u);
+				for (int i = 0; i < 4 && rest != 0u; ++i) {
+					uint take = min(rest, 16u);
+					raw |= refimg_shl64(uvec2(refimg_rans_raw(data, stop, raw_at, take), 0u), at);
+					raw_at += take;
+					at += take;
+					rest -= take;
+				}
+				z = refimg_shl64(uvec2(2u | (t & 1u), 0u), n - 1u) | raw;
+			}
+
+			// The edges of the block follow the edge rules of the predict filter.
+			uvec2 a = left;
+			uvec2 above = y == 0u ? uvec2(0u) : key[col];
+			uvec2 c3 = corner;
+			if (y == 0u) {
+				above = a;
+				c3 = a;
+			} else if (col == 0u) {
+				a = above;
+				c3 = above;
+			}
+			uvec2 guess = uvec2(0u);
+			if (predictor == 1u) guess = a;
+			if (predictor == 2u) guess = above;
+			if (predictor == 3u) guess = refimg_rans_gradient(a, above, c3, mask);
+			uvec2 residual = refimg_shr1(z) ^ ((z.x & 1u) != 0u ? uvec2(0xFFFFFFFFu) : uvec2(0u));
+			uvec2 k = refimg_add64(guess, residual) & mask;
+			corner = above;
+			left = k;
+			key[col] = k;
+			token[col] = t;
+			token_left = t;
+
+			uvec2 raw_sample = k;
+			if (is_signed) raw_sample = k ^ top;
+			if (is_float) raw_sample = (k & top) != uvec2(0u) ? k ^ top : ~k & mask;
+			refimg_store(C.index, ivec2(T.origin + origin + uvec2(col, y)), raw_sample);
+		}
+	}
+	return x == 0x8000u && pos == stop - 2u * ((raw_at + 15u) >> 4u) ? REFIMG_OK : REFIMG_ERR_FORMAT;
+}
+
+#endif // REFIMG_RANS
 
 #endif // REFIMG_GLSL
