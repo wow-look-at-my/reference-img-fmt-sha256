@@ -21,6 +21,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace refimg {
 
 inline constexpr uint16_t kVersionMajor = 1;
@@ -348,7 +352,7 @@ public:
 		write_bits(data, position(channel, px, py), chans_[channel].bits, raw);
 	}
 
-	// Reads the raw samples of one row of one channel. A sample of whole bytes on a byte boundary takes a short path.
+	// Reads the raw samples of one row of one channel, taking fast paths for common byte, word and tight bit layouts.
 	template <class W> void load_row(const uint8_t *data, size_t channel, uint32_t py, W *out) const {
 		const Chan &c = chans_[channel];
 		uint64_t    pos = position(channel, 0, py);
@@ -358,47 +362,240 @@ public:
 			size_t         stride = step / 8;
 			switch (c.bits) {
 			case 8:
-				for (uint32_t x = 0; x < width_; ++x, p += stride) out[x] = p[0];
+				if constexpr (sizeof(W) == 1) {
+					if (stride == 1) {
+						std::memcpy(out, p, width_);
+						return;
+					}
+				}
+				for (uint32_t x = 0; x < width_; ++x, p += stride) out[x] = W(p[0]);
 				return;
 			case 16:
-				for (uint32_t x = 0; x < width_; ++x, p += stride) out[x] = uint64_t(p[0]) | (uint64_t(p[1]) << 8);
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				if constexpr (sizeof(W) == 2) {
+					if (stride == 2) {
+						std::memcpy(out, p, size_t(width_) * 2);
+						return;
+					}
+				}
+#endif
+				for (uint32_t x = 0; x < width_; ++x, p += stride) out[x] = W(uint32_t(p[0]) | (uint32_t(p[1]) << 8));
 				return;
 			case 32:
-				for (uint32_t x = 0; x < width_; ++x, p += stride) out[x] = detail_get_u32(p);
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				if constexpr (sizeof(W) == 4) {
+					if (stride == 4) {
+						std::memcpy(out, p, size_t(width_) * 4);
+						return;
+					}
+				}
+#endif
+				for (uint32_t x = 0; x < width_; ++x, p += stride) out[x] = W(detail_get_u32(p));
 				return;
 			case 64:
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				if constexpr (sizeof(W) == 8) {
+					if (stride == 8) {
+						std::memcpy(out, p, size_t(width_) * 8);
+						return;
+					}
+				}
+#endif
 				for (uint32_t x = 0; x < width_; ++x, p += stride)
-					out[x] = uint64_t(detail_get_u32(p)) | (uint64_t(detail_get_u32(p + 4)) << 32);
+					out[x] = W(uint64_t(detail_get_u32(p)) | (uint64_t(detail_get_u32(p + 4)) << 32));
 				return;
 			default:
 				break;
 			}
 		}
+		if (step == 32 && ((pos - c.shift) & 7) == 0 && c.shift + c.bits <= 32) {
+			const uint8_t *p = data + ((pos - c.shift) >> 3);
+			unsigned       shift = c.shift;
+			uint32_t       mask = uint32_t(bit_mask(c.bits));
+			for (uint32_t x = 0; x < width_; ++x, p += 4) out[x] = W((detail_get_u32(p) >> shift) & mask);
+			return;
+		}
+		if (step == c.bits && (pos & 7) == 0) {
+			const uint8_t *p = data + (pos >> 3);
+			uint32_t       x = 0;
+			if (c.bits == 1) {
+				for (; x + 8 <= width_; x += 8, ++p) {
+					uint8_t b = *p;
+					out[x + 0] = W(b & 1u);
+					out[x + 1] = W((b >> 1) & 1u);
+					out[x + 2] = W((b >> 2) & 1u);
+					out[x + 3] = W((b >> 3) & 1u);
+					out[x + 4] = W((b >> 4) & 1u);
+					out[x + 5] = W((b >> 5) & 1u);
+					out[x + 6] = W((b >> 6) & 1u);
+					out[x + 7] = W((b >> 7) & 1u);
+				}
+				if (x < width_) {
+					uint8_t b = *p;
+					for (unsigned i = 0; x < width_; ++x, ++i) out[x] = W((b >> i) & 1u);
+				}
+				return;
+			}
+			if (c.bits == 4) {
+				for (; x + 2 <= width_; x += 2, ++p) {
+					uint8_t b = *p;
+					out[x + 0] = W(b & 0x0Fu);
+					out[x + 1] = W(b >> 4);
+				}
+				if (x < width_) out[x] = W(*p & 0x0Fu);
+				return;
+			}
+			if (c.bits == 12) {
+				for (; x + 2 <= width_; x += 2, p += 3) {
+					out[x + 0] = W(uint32_t(p[0]) | ((uint32_t(p[1]) & 0x0Fu) << 8));
+					out[x + 1] = W((uint32_t(p[1]) >> 4) | (uint32_t(p[2]) << 4));
+				}
+				if (x < width_) out[x] = W(uint32_t(p[0]) | ((uint32_t(p[1]) & 0x0Fu) << 8));
+				return;
+			}
+			if (c.bits == 20) {
+				for (; x + 2 <= width_; x += 2, p += 5) {
+					uint64_t v = uint64_t(p[0]) | (uint64_t(p[1]) << 8) | (uint64_t(p[2]) << 16) |
+					             (uint64_t(p[3]) << 24) | (uint64_t(p[4]) << 32);
+					out[x + 0] = W(v & 0xFFFFFu);
+					out[x + 1] = W((v >> 20) & 0xFFFFFu);
+				}
+				if (x < width_)
+					out[x] = W(uint32_t(p[0]) | (uint32_t(p[1]) << 8) | ((uint32_t(p[2]) & 0x0Fu) << 16));
+				return;
+			}
+		}
 		uint32_t x = 0;
-		for (; x < width_ && (pos >> 3) + 9 <= size_; ++x, pos += step) out[x] = detail::read_bits_wide(data, pos, c.bits);
-		for (; x < width_; ++x, pos += step) out[x] = read_bits(data, pos, c.bits);
+		for (; x < width_ && (pos >> 3) + 9 <= size_; ++x, pos += step) out[x] = W(detail::read_bits_wide(data, pos, c.bits));
+		for (; x < width_; ++x, pos += step) out[x] = W(read_bits(data, pos, c.bits));
 	}
 
 	template <class W> void store_row(uint8_t *data, size_t channel, uint32_t py, const W *in) const {
 		const Chan &c = chans_[channel];
 		uint64_t    pos = position(channel, 0, py);
 		uint32_t    step = runs_[c.run].unit_bits;
-		if (((pos | step) & 7) == 0 && (c.bits == 8 || c.bits == 16 || c.bits == 32 || c.bits == 64)) {
+		if (((pos | step) & 7) == 0) {
 			uint8_t *p = data + (pos >> 3);
 			size_t   stride = step / 8;
 			switch (c.bits) {
 			case 8:
+				if constexpr (sizeof(W) == 1) {
+					if (stride == 1) {
+						std::memcpy(p, in, width_);
+						return;
+					}
+				}
 				for (uint32_t x = 0; x < width_; ++x, p += stride) p[0] = uint8_t(in[x]);
 				return;
 			case 16:
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				if constexpr (sizeof(W) == 2) {
+					if (stride == 2) {
+						std::memcpy(p, in, size_t(width_) * 2);
+						return;
+					}
+				}
+#endif
 				for (uint32_t x = 0; x < width_; ++x, p += stride) {
-					p[0] = uint8_t(in[x]);
-					p[1] = uint8_t(uint64_t(in[x]) >> 8);
+					uint32_t v = uint32_t(in[x]);
+					p[0] = uint8_t(v);
+					p[1] = uint8_t(v >> 8);
+				}
+				return;
+			case 32:
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				if constexpr (sizeof(W) == 4) {
+					if (stride == 4) {
+						std::memcpy(p, in, size_t(width_) * 4);
+						return;
+					}
+				}
+#endif
+				for (uint32_t x = 0; x < width_; ++x, p += stride) detail_put_u32(p, uint32_t(in[x]));
+				return;
+			case 64:
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				if constexpr (sizeof(W) == 8) {
+					if (stride == 8) {
+						std::memcpy(p, in, size_t(width_) * 8);
+						return;
+					}
+				}
+#endif
+				for (uint32_t x = 0; x < width_; ++x, p += stride) {
+					uint64_t v = uint64_t(in[x]);
+					detail_put_u32(p, uint32_t(v));
+					detail_put_u32(p + 4, uint32_t(v >> 32));
 				}
 				return;
 			default:
-				for (uint32_t x = 0; x < width_; ++x, p += stride)
-					for (size_t i = 0; i < size_t(c.bits / 8); ++i) p[i] = uint8_t(uint64_t(in[x]) >> (8 * i));
+				break;
+			}
+		}
+		if (step == 32 && ((pos - c.shift) & 7) == 0 && c.shift + c.bits <= 32) {
+			uint8_t *p = data + ((pos - c.shift) >> 3);
+			unsigned shift = c.shift;
+			uint32_t mask = uint32_t(bit_mask(c.bits));
+			uint32_t clear = ~(mask << shift);
+			for (uint32_t x = 0; x < width_; ++x, p += 4)
+				detail_put_u32(p, (detail_get_u32(p) & clear) | ((uint32_t(in[x]) & mask) << shift));
+			return;
+		}
+		if (step == c.bits && (pos & 7) == 0) {
+			uint8_t *p = data + (pos >> 3);
+			uint32_t x = 0;
+			if (c.bits == 1) {
+				for (; x + 8 <= width_; x += 8, ++p) {
+					*p = uint8_t((uint32_t(in[x + 0]) & 1u) | ((uint32_t(in[x + 1]) & 1u) << 1) |
+					             ((uint32_t(in[x + 2]) & 1u) << 2) | ((uint32_t(in[x + 3]) & 1u) << 3) |
+					             ((uint32_t(in[x + 4]) & 1u) << 4) | ((uint32_t(in[x + 5]) & 1u) << 5) |
+					             ((uint32_t(in[x + 6]) & 1u) << 6) | ((uint32_t(in[x + 7]) & 1u) << 7));
+				}
+				if (x < width_) {
+					uint8_t  b = 0;
+					unsigned cnt = width_ - x;
+					for (unsigned i = 0; i < cnt; ++i) b |= uint8_t((uint32_t(in[x + i]) & 1u) << i);
+					uint8_t mask = uint8_t((1u << cnt) - 1u);
+					*p = uint8_t((*p & ~mask) | b);
+				}
+				return;
+			}
+			if (c.bits == 4) {
+				for (; x + 2 <= width_; x += 2, ++p)
+					*p = uint8_t((uint32_t(in[x + 0]) & 0x0Fu) | ((uint32_t(in[x + 1]) & 0x0Fu) << 4));
+				if (x < width_) *p = uint8_t((*p & 0xF0u) | (uint32_t(in[x]) & 0x0Fu));
+				return;
+			}
+			if (c.bits == 12) {
+				for (; x + 2 <= width_; x += 2, p += 3) {
+					uint32_t a = uint32_t(in[x + 0]) & 0xFFFu, b = uint32_t(in[x + 1]) & 0xFFFu;
+					p[0] = uint8_t(a);
+					p[1] = uint8_t((a >> 8) | ((b & 0x0Fu) << 4));
+					p[2] = uint8_t(b >> 4);
+				}
+				if (x < width_) {
+					uint32_t a = uint32_t(in[x]) & 0xFFFu;
+					p[0] = uint8_t(a);
+					p[1] = uint8_t((p[1] & 0xF0u) | (a >> 8));
+				}
+				return;
+			}
+			if (c.bits == 20) {
+				for (; x + 2 <= width_; x += 2, p += 5) {
+					uint64_t a = uint64_t(in[x + 0]) & 0xFFFFFu, b = uint64_t(in[x + 1]) & 0xFFFFFu;
+					uint64_t v = a | (b << 20);
+					p[0] = uint8_t(v);
+					p[1] = uint8_t(v >> 8);
+					p[2] = uint8_t(v >> 16);
+					p[3] = uint8_t(v >> 24);
+					p[4] = uint8_t(v >> 32);
+				}
+				if (x < width_) {
+					uint32_t a = uint32_t(in[x]) & 0xFFFFFu;
+					p[0] = uint8_t(a);
+					p[1] = uint8_t(a >> 8);
+					p[2] = uint8_t((p[2] & 0xF0u) | (a >> 16));
+				}
 				return;
 			}
 		}
@@ -409,7 +606,18 @@ public:
 
 private:
 	static uint32_t detail_get_u32(const uint8_t *p) {
-		return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+		uint32_t v;
+		std::memcpy(&v, p, 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+		v = __builtin_bswap32(v);
+#endif
+		return v;
+	}
+	static void detail_put_u32(uint8_t *p, uint32_t v) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+		v = __builtin_bswap32(v);
+#endif
+		std::memcpy(p, &v, 4);
 	}
 	struct Chan {
 		uint32_t run;
@@ -465,6 +673,20 @@ inline unsigned bit_length(uint64_t v) {
 #endif
 }
 
+inline unsigned bit_length_u8(uint8_t v) {
+	static constexpr uint8_t kLen[256] = {
+		0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+		6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+		7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+		7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+		8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+		8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+		8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+		8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+	};
+	return kLen[v];
+}
+
 // Maps a raw sample to an integer that grows with the value of the sample.
 inline uint64_t order_key(SampleType type, unsigned n, uint64_t raw) {
 	uint64_t top = uint64_t(1) << (n - 1);
@@ -480,22 +702,26 @@ inline uint64_t order_raw(SampleType type, unsigned n, uint64_t key) {
 	return key;
 }
 
+inline uint64_t section_size(unsigned bits, uint32_t width, uint32_t height) {
+	uint64_t pixels = uint64_t(width) * height;
+	uint64_t section = add_sat(height, mul_sat(bits / 8, pixels));
+	if (bits % 8) section = add_sat(section, mul_sat(height, (uint64_t(width) * (bits % 8) + 7) / 8));
+	return section;
+}
+
 } // namespace detail
 
 // The size of the predict-filtered data of a region of a layer, or kTooLarge.
 inline uint64_t predict_size(const Layer &layer, uint32_t width, uint32_t height) {
-	uint64_t total = 0, pixels = uint64_t(width) * height;
+	uint64_t total = 0;
 	for (const Channel &c : layer.channels) {
 		if (c.type == SampleType::Pad) continue;
-		uint64_t section = detail::add_sat(height, detail::mul_sat(c.bits / 8, pixels));
-		if (c.bits % 8) section = detail::add_sat(section, detail::mul_sat(height, (uint64_t(width) * (c.bits % 8) + 7) / 8));
-		total = detail::add_sat(total, section);
+		total = detail::add_sat(total, detail::section_size(c.bits, width, height));
 	}
 	return total;
 }
 
 // The length of the logical payload of a tile block of the layer.
-// A rANS tile has no fixed length, and this gives the length of its plain data.
 inline uint64_t stored_size(const Layer &layer, const Grid &grid, Filter filter) {
 	return filter == Filter::Predict ? predict_size(layer, grid.width(), grid.height()) : grid.size();
 }
@@ -510,14 +736,15 @@ inline bool has_order_map(SampleType t) {
 }
 
 template <class W> inline W zigzag(W residual, unsigned n, W mask) {
-	return W(((residual << 1) ^ (0 - (residual >> (n - 1)))) & mask);
+	return W(((residual << 1) ^ (W(0) - W(residual >> (n - 1)))) & mask);
 }
 
-template <class W> inline W unzigzag(W coded) { return W((coded >> 1) ^ (0 - (coded & 1))); }
+template <class W> inline W unzigzag(W coded) { return W((coded >> 1) ^ (W(0) - W(coded & 1))); }
 
 template <class W> inline W gradient(W a, W b, W c, W mask) {
 	W lo = std::min(a, b), hi = std::max(a, b);
-	return c >= hi ? lo : c <= lo ? hi : W((a + b - c) & mask);
+	W cl = std::min(std::max(c, lo), hi);
+	return W((a + b - cl) & mask);
 }
 
 // Writes the coded samples of one row for one predictor, and returns the cost of the row.
@@ -543,28 +770,872 @@ inline uint64_t predict_row(unsigned predictor, const W *cur, const W *prev, uin
 	return cost;
 }
 
+template <class W> inline void order_key_row(SampleType type, unsigned n, W *row, uint32_t w) {
+	W top = W(uint64_t(1) << (n - 1));
+	if (type == SampleType::SInt || type == SampleType::SNorm) {
+		uint32_t x = 0;
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) == 1) {
+			__m256i vt = _mm256_set1_epi8(char(top));
+			for (; x + 32 <= w; x += 32)
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(row + x),
+				                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + x)), vt));
+		} else if constexpr (sizeof(W) == 2) {
+			__m256i vt = _mm256_set1_epi16(int16_t(top));
+			for (; x + 16 <= w; x += 16)
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(row + x),
+				                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + x)), vt));
+		} else if constexpr (sizeof(W) == 4) {
+			__m256i vt = _mm256_set1_epi32(int32_t(top));
+			for (; x + 8 <= w; x += 8)
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(row + x),
+				                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + x)), vt));
+		}
+#endif
+		for (; x < w; ++x) row[x] = W(row[x] ^ top);
+	} else if (type == SampleType::Float) {
+		W        low = W(bit_mask(n) ^ top);
+		uint32_t x = 0;
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) == 2) {
+			if (n == 16) {
+				__m256i vt = _mm256_set1_epi16(int16_t(0x8000));
+				__m256i vl = _mm256_set1_epi16(0x7FFF);
+				for (; x + 16 <= w; x += 16) {
+					__m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + x));
+					__m256i m = _mm256_or_si256(vt, _mm256_and_si256(_mm256_srai_epi16(v, 15), vl));
+					_mm256_storeu_si256(reinterpret_cast<__m256i *>(row + x), _mm256_xor_si256(v, m));
+				}
+			}
+		} else if constexpr (sizeof(W) == 4) {
+			if (n == 32) {
+				__m256i vt = _mm256_set1_epi32(int32_t(0x80000000u));
+				__m256i vl = _mm256_set1_epi32(0x7FFFFFFF);
+				for (; x + 8 <= w; x += 8) {
+					__m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + x));
+					__m256i m = _mm256_or_si256(vt, _mm256_and_si256(_mm256_srai_epi32(v, 31), vl));
+					_mm256_storeu_si256(reinterpret_cast<__m256i *>(row + x), _mm256_xor_si256(v, m));
+				}
+			}
+		}
+#endif
+		for (; x < w; ++x) {
+			W v = row[x];
+			W neg = W(W(0) - W(v >> (n - 1)));
+			row[x] = W(v ^ (top | (neg & low)));
+		}
+	}
+}
+
+template <class W> inline void order_raw_row(SampleType type, unsigned n, const W *keys, W *raw, uint32_t w) {
+	W top = W(uint64_t(1) << (n - 1));
+	if (type == SampleType::SInt || type == SampleType::SNorm) {
+		uint32_t x = 0;
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) == 1) {
+			__m256i vt = _mm256_set1_epi8(char(top));
+			for (; x + 32 <= w; x += 32)
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(raw + x),
+				                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(keys + x)), vt));
+		} else if constexpr (sizeof(W) == 2) {
+			__m256i vt = _mm256_set1_epi16(int16_t(top));
+			for (; x + 16 <= w; x += 16)
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(raw + x),
+				                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(keys + x)), vt));
+		} else if constexpr (sizeof(W) == 4) {
+			__m256i vt = _mm256_set1_epi32(int32_t(top));
+			for (; x + 8 <= w; x += 8)
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(raw + x),
+				                    _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(keys + x)), vt));
+		}
+#endif
+		for (; x < w; ++x) raw[x] = W(keys[x] ^ top);
+	} else if (type == SampleType::Float) {
+		W        low = W(bit_mask(n) ^ top);
+		uint32_t x = 0;
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) == 2) {
+			if (n == 16) {
+				__m256i vt = _mm256_set1_epi16(int16_t(0x8000));
+				__m256i vl = _mm256_set1_epi16(0x7FFF);
+				for (; x + 16 <= w; x += 16) {
+					__m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(keys + x));
+					__m256i m = _mm256_or_si256(vt, _mm256_andnot_si256(_mm256_srai_epi16(v, 15), vl));
+					_mm256_storeu_si256(reinterpret_cast<__m256i *>(raw + x), _mm256_xor_si256(v, m));
+				}
+			}
+		} else if constexpr (sizeof(W) == 4) {
+			if (n == 32) {
+				__m256i vt = _mm256_set1_epi32(int32_t(0x80000000u));
+				__m256i vl = _mm256_set1_epi32(0x7FFFFFFF);
+				for (; x + 8 <= w; x += 8) {
+					__m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(keys + x));
+					__m256i m = _mm256_or_si256(vt, _mm256_andnot_si256(_mm256_srai_epi32(v, 31), vl));
+					_mm256_storeu_si256(reinterpret_cast<__m256i *>(raw + x), _mm256_xor_si256(v, m));
+				}
+			}
+		}
+#endif
+		for (; x < w; ++x) {
+			W v = keys[x];
+			W pos = W(W(0) - W(1u - unsigned(v >> (n - 1))));
+			raw[x] = W(v ^ (top | (pos & low)));
+		}
+	}
+}
+
+#if defined(__AVX2__)
+inline uint64_t hsum_u64(__m256i v) {
+	__m128i lo = _mm256_castsi256_si128(v), hi = _mm256_extracti128_si256(v, 1);
+	__m128i s = _mm_add_epi64(lo, hi);
+	uint64_t a = uint64_t(_mm_cvtsi128_si64(s));
+	uint64_t b = uint64_t(_mm_cvtsi128_si64(_mm_srli_si128(s, 8)));
+	return a + b;
+}
+
+inline __m256i bitlen_bytes_avx2(__m256i v) {
+	const __m256i low = _mm256_setr_epi8(0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4,
+	                                     0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4);
+	const __m256i high = _mm256_setr_epi8(0, 5, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8,
+	                                      0, 5, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8);
+	const __m256i nib = _mm256_set1_epi8(15);
+	return _mm256_max_epu8(_mm256_shuffle_epi8(low, _mm256_and_si256(v, nib)),
+	                       _mm256_shuffle_epi8(high, _mm256_and_si256(_mm256_srli_epi16(v, 4), nib)));
+}
+
+inline __m256i bitlen_u16_avx2(__m256i v) {
+	const __m256i zero = _mm256_setzero_si256();
+	__m256i w = bitlen_bytes_avx2(v);
+	__m256i hi = _mm256_srli_epi16(w, 8);
+	hi = _mm256_add_epi16(hi, _mm256_and_si256(_mm256_cmpgt_epi16(hi, zero), _mm256_set1_epi16(8)));
+	return _mm256_max_epi16(hi, _mm256_and_si256(w, _mm256_set1_epi16(255)));
+}
+
+inline __m256i bitlen_u32_avx2(__m256i v) {
+	const __m256i zero = _mm256_setzero_si256();
+	const __m256i ff = _mm256_set1_epi32(255);
+	__m256i w = bitlen_bytes_avx2(v);
+	__m256i b0 = _mm256_and_si256(w, ff);
+	__m256i b1 = _mm256_and_si256(_mm256_srli_epi32(w, 8), ff);
+	__m256i b2 = _mm256_and_si256(_mm256_srli_epi32(w, 16), ff);
+	__m256i b3 = _mm256_srli_epi32(w, 24);
+	b1 = _mm256_add_epi32(b1, _mm256_and_si256(_mm256_cmpgt_epi32(b1, zero), _mm256_set1_epi32(8)));
+	b2 = _mm256_add_epi32(b2, _mm256_and_si256(_mm256_cmpgt_epi32(b2, zero), _mm256_set1_epi32(16)));
+	b3 = _mm256_add_epi32(b3, _mm256_and_si256(_mm256_cmpgt_epi32(b3, zero), _mm256_set1_epi32(24)));
+	return _mm256_max_epi32(_mm256_max_epi32(b0, b1), _mm256_max_epi32(b2, b3));
+}
+
+// Evaluates all of them row predictors in one pass and returns the lowest-cost predictor id (ties to lowest
+// id).
+inline unsigned choose_predictor_u8_avx2(const uint8_t *cur, const uint8_t *prev, uint32_t w, unsigned n) {
+	const uint8_t *cur_m1 = cur - 1;
+	uint8_t        mask = uint8_t(bit_mask(n));
+	uint8_t        top = uint8_t(1u << (n - 1));
+	const __m256i  zero = _mm256_setzero_si256();
+	const __m256i  vmask = _mm256_set1_epi8(char(mask));
+	const __m256i  vtop = _mm256_set1_epi8(char(top));
+	auto zz = [&](__m256i r) {
+		__m256i s = _mm256_cmpeq_epi8(_mm256_and_si256(r, vtop), vtop);
+		__m256i z = _mm256_xor_si256(_mm256_add_epi8(r, r), s);
+		return n == 8 ? z : _mm256_and_si256(z, vmask);
+	};
+	if (!prev) {
+		__m256i  s0 = zero, s1 = zero;
+		uint32_t x = 0;
+		for (; x + 32 <= w; x += 32) {
+			__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+			__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+			s0 = _mm256_add_epi64(s0, _mm256_sad_epu8(bitlen_bytes_avx2(zz(vc)), zero));
+			s1 = _mm256_add_epi64(s1, _mm256_sad_epu8(bitlen_bytes_avx2(zz(_mm256_sub_epi8(vc, va))), zero));
+		}
+		uint64_t c0 = hsum_u64(s0), c1 = hsum_u64(s1);
+		for (; x < w; ++x) {
+			uint8_t v = cur[x];
+			c0 += bit_length_u8(zigzag<uint8_t>(v, n, mask));
+			c1 += bit_length_u8(zigzag<uint8_t>(uint8_t((v - cur_m1[x]) & mask), n, mask));
+		}
+		return c1 < c0 ? 1u : 0u;
+	}
+	const uint8_t *prev_m1 = prev - 1;
+	__m256i        s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+	uint32_t       x = 0;
+	for (; x + 32 <= w; x += 32) {
+		__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+		__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+		__m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x));
+		__m256i vd = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev_m1 + x));
+		__m256i lo = _mm256_min_epu8(va, vb), hi = _mm256_max_epu8(va, vb);
+		__m256i gr = _mm256_sub_epi8(_mm256_add_epi8(va, vb), _mm256_min_epu8(_mm256_max_epu8(vd, lo), hi));
+		s0 = _mm256_add_epi64(s0, _mm256_sad_epu8(bitlen_bytes_avx2(zz(vc)), zero));
+		s1 = _mm256_add_epi64(s1, _mm256_sad_epu8(bitlen_bytes_avx2(zz(_mm256_sub_epi8(vc, va))), zero));
+		s2 = _mm256_add_epi64(s2, _mm256_sad_epu8(bitlen_bytes_avx2(zz(_mm256_sub_epi8(vc, vb))), zero));
+		s3 = _mm256_add_epi64(s3, _mm256_sad_epu8(bitlen_bytes_avx2(zz(_mm256_sub_epi8(vc, gr))), zero));
+	}
+	uint64_t cost[4] = {hsum_u64(s0), hsum_u64(s1), hsum_u64(s2), hsum_u64(s3)};
+	for (; x < w; ++x) {
+		uint8_t v = cur[x], a = cur_m1[x], b = prev[x], c = prev_m1[x];
+		cost[0] += bit_length_u8(zigzag<uint8_t>(v, n, mask));
+		cost[1] += bit_length_u8(zigzag<uint8_t>(uint8_t((v - a) & mask), n, mask));
+		cost[2] += bit_length_u8(zigzag<uint8_t>(uint8_t((v - b) & mask), n, mask));
+		cost[3] += bit_length_u8(zigzag<uint8_t>(uint8_t((v - gradient<uint8_t>(a, b, c, mask)) & mask), n, mask));
+	}
+	unsigned best = 0;
+	for (unsigned p = 1; p < 4; ++p)
+		if (cost[p] < cost[best]) best = p;
+	return best;
+}
+
+inline unsigned choose_predictor_u16_avx2(const uint16_t *cur, const uint16_t *prev, uint32_t w, unsigned n) {
+	const uint16_t *cur_m1 = cur - 1;
+	uint16_t        mask = uint16_t(bit_mask(n));
+	uint16_t        top = uint16_t(1u << (n - 1));
+	const __m256i   zero = _mm256_setzero_si256();
+	const __m256i   vmask = _mm256_set1_epi16(int16_t(mask));
+	const __m256i   vtop = _mm256_set1_epi16(int16_t(top));
+	auto zz = [&](__m256i r) {
+		__m256i s = _mm256_cmpeq_epi16(_mm256_and_si256(r, vtop), vtop);
+		__m256i z = _mm256_xor_si256(_mm256_add_epi16(r, r), s);
+		return n == 16 ? z : _mm256_and_si256(z, vmask);
+	};
+	if (!prev) {
+		__m256i  s0 = zero, s1 = zero;
+		uint32_t x = 0;
+		for (; x + 16 <= w; x += 16) {
+			__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+			__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+			s0 = _mm256_add_epi64(s0, _mm256_sad_epu8(bitlen_u16_avx2(zz(vc)), zero));
+			s1 = _mm256_add_epi64(s1, _mm256_sad_epu8(bitlen_u16_avx2(zz(_mm256_sub_epi16(vc, va))), zero));
+		}
+		uint64_t c0 = hsum_u64(s0), c1 = hsum_u64(s1);
+		for (; x < w; ++x) {
+			uint16_t v = cur[x];
+			c0 += bit_length(zigzag<uint16_t>(v, n, mask));
+			c1 += bit_length(zigzag<uint16_t>(uint16_t((v - cur_m1[x]) & mask), n, mask));
+		}
+		return c1 < c0 ? 1u : 0u;
+	}
+	const uint16_t *prev_m1 = prev - 1;
+	__m256i         s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+	uint32_t        x = 0;
+	for (; x + 16 <= w; x += 16) {
+		__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+		__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+		__m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x));
+		__m256i vd = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev_m1 + x));
+		__m256i lo = _mm256_min_epu16(va, vb), hi = _mm256_max_epu16(va, vb);
+		__m256i gr = _mm256_sub_epi16(_mm256_add_epi16(va, vb), _mm256_min_epu16(_mm256_max_epu16(vd, lo), hi));
+		s0 = _mm256_add_epi64(s0, _mm256_sad_epu8(bitlen_u16_avx2(zz(vc)), zero));
+		s1 = _mm256_add_epi64(s1, _mm256_sad_epu8(bitlen_u16_avx2(zz(_mm256_sub_epi16(vc, va))), zero));
+		s2 = _mm256_add_epi64(s2, _mm256_sad_epu8(bitlen_u16_avx2(zz(_mm256_sub_epi16(vc, vb))), zero));
+		s3 = _mm256_add_epi64(s3, _mm256_sad_epu8(bitlen_u16_avx2(zz(_mm256_sub_epi16(vc, gr))), zero));
+	}
+	uint64_t cost[4] = {hsum_u64(s0), hsum_u64(s1), hsum_u64(s2), hsum_u64(s3)};
+	for (; x < w; ++x) {
+		uint16_t v = cur[x], a = cur_m1[x], b = prev[x], c = prev_m1[x];
+		cost[0] += bit_length(zigzag<uint16_t>(v, n, mask));
+		cost[1] += bit_length(zigzag<uint16_t>(uint16_t((v - a) & mask), n, mask));
+		cost[2] += bit_length(zigzag<uint16_t>(uint16_t((v - b) & mask), n, mask));
+		cost[3] += bit_length(zigzag<uint16_t>(uint16_t((v - gradient<uint16_t>(a, b, c, mask)) & mask), n, mask));
+	}
+	unsigned best = 0;
+	for (unsigned p = 1; p < 4; ++p)
+		if (cost[p] < cost[best]) best = p;
+	return best;
+}
+
+inline unsigned choose_predictor_u32_avx2(const uint32_t *cur, const uint32_t *prev, uint32_t w, unsigned n) {
+	const uint32_t *cur_m1 = cur - 1;
+	uint32_t        mask = uint32_t(bit_mask(n));
+	uint32_t        top = uint32_t(1u) << (n - 1);
+	const __m256i   zero = _mm256_setzero_si256();
+	const __m256i   vmask = _mm256_set1_epi32(int32_t(mask));
+	const __m256i   vtop = _mm256_set1_epi32(int32_t(top));
+	auto zz = [&](__m256i r) {
+		__m256i s = _mm256_cmpeq_epi32(_mm256_and_si256(r, vtop), vtop);
+		__m256i z = _mm256_xor_si256(_mm256_add_epi32(r, r), s);
+		return n == 32 ? z : _mm256_and_si256(z, vmask);
+	};
+	if (!prev) {
+		__m256i  s0 = zero, s1 = zero;
+		uint32_t x = 0;
+		for (; x + 8 <= w; x += 8) {
+			__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+			__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+			s0 = _mm256_add_epi64(s0, _mm256_sad_epu8(bitlen_u32_avx2(zz(vc)), zero));
+			s1 = _mm256_add_epi64(s1, _mm256_sad_epu8(bitlen_u32_avx2(zz(_mm256_sub_epi32(vc, va))), zero));
+		}
+		uint64_t c0 = hsum_u64(s0), c1 = hsum_u64(s1);
+		for (; x < w; ++x) {
+			uint32_t v = cur[x];
+			c0 += bit_length(zigzag<uint32_t>(v, n, mask));
+			c1 += bit_length(zigzag<uint32_t>(uint32_t((v - cur_m1[x]) & mask), n, mask));
+		}
+		return c1 < c0 ? 1u : 0u;
+	}
+	const uint32_t *prev_m1 = prev - 1;
+	__m256i         s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+	uint32_t        x = 0;
+	for (; x + 8 <= w; x += 8) {
+		__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+		__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+		__m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x));
+		__m256i vd = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev_m1 + x));
+		__m256i lo = _mm256_min_epu32(va, vb), hi = _mm256_max_epu32(va, vb);
+		__m256i gr = _mm256_sub_epi32(_mm256_add_epi32(va, vb), _mm256_min_epu32(_mm256_max_epu32(vd, lo), hi));
+		s0 = _mm256_add_epi64(s0, _mm256_sad_epu8(bitlen_u32_avx2(zz(vc)), zero));
+		s1 = _mm256_add_epi64(s1, _mm256_sad_epu8(bitlen_u32_avx2(zz(_mm256_sub_epi32(vc, va))), zero));
+		s2 = _mm256_add_epi64(s2, _mm256_sad_epu8(bitlen_u32_avx2(zz(_mm256_sub_epi32(vc, vb))), zero));
+		s3 = _mm256_add_epi64(s3, _mm256_sad_epu8(bitlen_u32_avx2(zz(_mm256_sub_epi32(vc, gr))), zero));
+	}
+	uint64_t cost[4] = {hsum_u64(s0), hsum_u64(s1), hsum_u64(s2), hsum_u64(s3)};
+	for (; x < w; ++x) {
+		uint32_t v = cur[x], a = cur_m1[x], b = prev[x], c = prev_m1[x];
+		cost[0] += bit_length(zigzag<uint32_t>(v, n, mask));
+		cost[1] += bit_length(zigzag<uint32_t>(uint32_t((v - a) & mask), n, mask));
+		cost[2] += bit_length(zigzag<uint32_t>(uint32_t((v - b) & mask), n, mask));
+		cost[3] += bit_length(zigzag<uint32_t>(uint32_t((v - gradient<uint32_t>(a, b, c, mask)) & mask), n, mask));
+	}
+	unsigned best = 0;
+	for (unsigned p = 1; p < 4; ++p)
+		if (cost[p] < cost[best]) best = p;
+	return best;
+}
+#endif
+
+// Selects the lowest-cost predictor for one row (ties to lowest id).
+template <class W> inline unsigned choose_predictor(const W *cur, const W *prev, uint32_t w, unsigned n) {
+#if defined(__AVX2__)
+	if constexpr (sizeof(W) == 1) return choose_predictor_u8_avx2(cur, prev, w, n);
+	if constexpr (sizeof(W) == 2) return choose_predictor_u16_avx2(cur, prev, w, n);
+	if constexpr (sizeof(W) == 4) return choose_predictor_u32_avx2(cur, prev, w, n);
+#endif
+	const W *cur_m1 = cur - 1;
+	W        mask = W(bit_mask(n));
+	uint64_t cost[4] = {0, 0, 0, 0};
+	auto     bl = [](W v) -> unsigned {
+        if constexpr (sizeof(W) == 1) return bit_length_u8(v);
+        return bit_length(v);
+	};
+	if (!prev) {
+		for (uint32_t x = 0; x < w; ++x) {
+			W v = cur[x];
+			cost[0] += bl(zigzag<W>(v, n, mask));
+			cost[1] += bl(zigzag<W>(W((v - cur_m1[x]) & mask), n, mask));
+		}
+		return cost[1] < cost[0] ? 1u : 0u;
+	}
+	const W *prev_m1 = prev - 1;
+	for (uint32_t x = 0; x < w; ++x) {
+		W v = cur[x], a = cur_m1[x], b = prev[x], c = prev_m1[x];
+		cost[0] += bl(zigzag<W>(v, n, mask));
+		cost[1] += bl(zigzag<W>(W((v - a) & mask), n, mask));
+		cost[2] += bl(zigzag<W>(W((v - b) & mask), n, mask));
+		cost[3] += bl(zigzag<W>(W((v - gradient<W>(a, b, c, mask)) & mask), n, mask));
+	}
+	unsigned best = 0;
+	for (unsigned p = 1; p < 4; ++p)
+		if (cost[p] < cost[best]) best = p;
+	return best;
+}
+
+// Writes the coded samples of one row for `predictor`.
+template <class W>
+inline void encode_row(unsigned predictor, const W *cur, const W *prev, uint32_t w, unsigned n, W *coded) {
+	const W *cur_m1 = cur - 1;
+	const W *prev_m1 = prev ? prev - 1 : nullptr;
+	W        mask = W(bit_mask(n));
+	uint32_t x = 0;
+#if defined(__AVX2__)
+	if constexpr (sizeof(W) == 1) {
+		const __m256i vmask = _mm256_set1_epi8(char(mask));
+		const __m256i vtop = _mm256_set1_epi8(char(1u << (n - 1)));
+		auto          zz = [&](__m256i r) {
+            __m256i s = _mm256_cmpeq_epi8(_mm256_and_si256(r, vtop), vtop);
+            __m256i z = _mm256_xor_si256(_mm256_add_epi8(r, r), s);
+            return n == 8 ? z : _mm256_and_si256(z, vmask);
+		};
+		if (predictor == 0) {
+			for (; x + 32 <= w; x += 32)
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x),
+				                    zz(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x))));
+		} else if (predictor == 1 || !prev) {
+			for (; x + 32 <= w; x += 32) {
+				__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+				__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x), zz(_mm256_sub_epi8(vc, va)));
+			}
+		} else if (predictor == 2) {
+			for (; x + 32 <= w; x += 32) {
+				__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+				__m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x), zz(_mm256_sub_epi8(vc, vb)));
+			}
+		} else {
+			for (; x + 32 <= w; x += 32) {
+				__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+				__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+				__m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x));
+				__m256i vd = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev_m1 + x));
+				__m256i lo = _mm256_min_epu8(va, vb), hi = _mm256_max_epu8(va, vb);
+				__m256i gr = _mm256_sub_epi8(_mm256_add_epi8(va, vb), _mm256_min_epu8(_mm256_max_epu8(vd, lo), hi));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x), zz(_mm256_sub_epi8(vc, gr)));
+			}
+		}
+	} else if constexpr (sizeof(W) == 2) {
+		const __m256i vmask = _mm256_set1_epi16(int16_t(mask));
+		const __m256i vtop = _mm256_set1_epi16(int16_t(1u << (n - 1)));
+		auto          zz = [&](__m256i r) {
+            __m256i s = _mm256_cmpeq_epi16(_mm256_and_si256(r, vtop), vtop);
+            __m256i z = _mm256_xor_si256(_mm256_add_epi16(r, r), s);
+            return n == 16 ? z : _mm256_and_si256(z, vmask);
+		};
+		if (predictor == 0) {
+			for (; x + 16 <= w; x += 16)
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x),
+				                    zz(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x))));
+		} else if (predictor == 1 || !prev) {
+			for (; x + 16 <= w; x += 16) {
+				__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+				__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x), zz(_mm256_sub_epi16(vc, va)));
+			}
+		} else if (predictor == 2) {
+			for (; x + 16 <= w; x += 16) {
+				__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+				__m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x), zz(_mm256_sub_epi16(vc, vb)));
+			}
+		} else {
+			for (; x + 16 <= w; x += 16) {
+				__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+				__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+				__m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x));
+				__m256i vd = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev_m1 + x));
+				__m256i lo = _mm256_min_epu16(va, vb), hi = _mm256_max_epu16(va, vb);
+				__m256i gr = _mm256_sub_epi16(_mm256_add_epi16(va, vb), _mm256_min_epu16(_mm256_max_epu16(vd, lo), hi));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x), zz(_mm256_sub_epi16(vc, gr)));
+			}
+		}
+	} else if constexpr (sizeof(W) == 4) {
+		const __m256i vmask = _mm256_set1_epi32(int32_t(mask));
+		const __m256i vtop = _mm256_set1_epi32(int32_t(uint32_t(1u) << (n - 1)));
+		auto          zz = [&](__m256i r) {
+            __m256i s = _mm256_cmpeq_epi32(_mm256_and_si256(r, vtop), vtop);
+            __m256i z = _mm256_xor_si256(_mm256_add_epi32(r, r), s);
+            return n == 32 ? z : _mm256_and_si256(z, vmask);
+		};
+		if (predictor == 0) {
+			for (; x + 8 <= w; x += 8)
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x),
+				                    zz(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x))));
+		} else if (predictor == 1 || !prev) {
+			for (; x + 8 <= w; x += 8) {
+				__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+				__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x), zz(_mm256_sub_epi32(vc, va)));
+			}
+		} else if (predictor == 2) {
+			for (; x + 8 <= w; x += 8) {
+				__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+				__m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x), zz(_mm256_sub_epi32(vc, vb)));
+			}
+		} else {
+			for (; x + 8 <= w; x += 8) {
+				__m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+				__m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur_m1 + x));
+				__m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x));
+				__m256i vd = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev_m1 + x));
+				__m256i lo = _mm256_min_epu32(va, vb), hi = _mm256_max_epu32(va, vb);
+				__m256i gr = _mm256_sub_epi32(_mm256_add_epi32(va, vb), _mm256_min_epu32(_mm256_max_epu32(vd, lo), hi));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(coded + x), zz(_mm256_sub_epi32(vc, gr)));
+			}
+		}
+	}
+#endif
+	if (predictor == 0) {
+		for (; x < w; ++x) coded[x] = zigzag<W>(cur[x], n, mask);
+	} else if (predictor == 1 || !prev) {
+		for (; x < w; ++x) coded[x] = zigzag<W>(W((cur[x] - cur_m1[x]) & mask), n, mask);
+	} else if (predictor == 2) {
+		for (; x < w; ++x) coded[x] = zigzag<W>(W((cur[x] - prev[x]) & mask), n, mask);
+	} else {
+		for (; x < w; ++x)
+			coded[x] = zigzag<W>(W((cur[x] - gradient<W>(cur_m1[x], prev[x], prev_m1[x], mask)) & mask), n, mask);
+	}
+}
+
+#if defined(__AVX2__)
+inline void unzigzag_row_u8_avx2(uint8_t *cur, uint32_t w) {
+	const __m256i zero = _mm256_setzero_si256(), one = _mm256_set1_epi8(1), lo7 = _mm256_set1_epi8(0x7F);
+	uint32_t      x = 0;
+	for (; x + 32 <= w; x += 32) {
+		__m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+		__m256i half = _mm256_and_si256(_mm256_srli_epi16(v, 1), lo7);
+		__m256i neg = _mm256_sub_epi8(zero, _mm256_and_si256(v, one));
+		_mm256_storeu_si256(reinterpret_cast<__m256i *>(cur + x), _mm256_xor_si256(half, neg));
+	}
+	for (; x < w; ++x) cur[x] = unzigzag<uint8_t>(cur[x]);
+}
+
+inline void unzigzag_row_u16_avx2(uint16_t *cur, uint32_t w) {
+	const __m256i zero = _mm256_setzero_si256(), one = _mm256_set1_epi16(1);
+	uint32_t      x = 0;
+	for (; x + 16 <= w; x += 16) {
+		__m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+		__m256i half = _mm256_srli_epi16(v, 1);
+		__m256i neg = _mm256_sub_epi16(zero, _mm256_and_si256(v, one));
+		_mm256_storeu_si256(reinterpret_cast<__m256i *>(cur + x), _mm256_xor_si256(half, neg));
+	}
+	for (; x < w; ++x) cur[x] = unzigzag<uint16_t>(cur[x]);
+}
+
+inline void unzigzag_row_u32_avx2(uint32_t *cur, uint32_t w) {
+	const __m256i zero = _mm256_setzero_si256(), one = _mm256_set1_epi32(1);
+	uint32_t      x = 0;
+	for (; x + 8 <= w; x += 8) {
+		__m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x));
+		__m256i half = _mm256_srli_epi32(v, 1);
+		__m256i neg = _mm256_sub_epi32(zero, _mm256_and_si256(v, one));
+		_mm256_storeu_si256(reinterpret_cast<__m256i *>(cur + x), _mm256_xor_si256(half, neg));
+	}
+	for (; x < w; ++x) cur[x] = unzigzag<uint32_t>(cur[x]);
+}
+
+inline void transpose8x8_u8(__m128i r[8]) {
+	__m128i t0 = _mm_unpacklo_epi8(r[0], r[1]), t1 = _mm_unpacklo_epi8(r[2], r[3]);
+	__m128i t2 = _mm_unpacklo_epi8(r[4], r[5]), t3 = _mm_unpacklo_epi8(r[6], r[7]);
+	__m128i u0 = _mm_unpacklo_epi16(t0, t1), u1 = _mm_unpackhi_epi16(t0, t1);
+	__m128i u2 = _mm_unpacklo_epi16(t2, t3), u3 = _mm_unpackhi_epi16(t2, t3);
+	__m128i v0 = _mm_unpacklo_epi32(u0, u2), v1 = _mm_unpackhi_epi32(u0, u2);
+	__m128i v2 = _mm_unpacklo_epi32(u1, u3), v3 = _mm_unpackhi_epi32(u1, u3);
+	r[0] = v0;
+	r[1] = _mm_srli_si128(v0, 8);
+	r[2] = v1;
+	r[3] = _mm_srli_si128(v1, 8);
+	r[4] = v2;
+	r[5] = _mm_srli_si128(v2, 8);
+	r[6] = v3;
+	r[7] = _mm_srli_si128(v3, 8);
+}
+
+inline void transpose8x8_u16(__m128i r[8]) {
+	__m128i t0 = _mm_unpacklo_epi16(r[0], r[1]), t1 = _mm_unpackhi_epi16(r[0], r[1]);
+	__m128i t2 = _mm_unpacklo_epi16(r[2], r[3]), t3 = _mm_unpackhi_epi16(r[2], r[3]);
+	__m128i t4 = _mm_unpacklo_epi16(r[4], r[5]), t5 = _mm_unpackhi_epi16(r[4], r[5]);
+	__m128i t6 = _mm_unpacklo_epi16(r[6], r[7]), t7 = _mm_unpackhi_epi16(r[6], r[7]);
+	__m128i u0 = _mm_unpacklo_epi32(t0, t2), u1 = _mm_unpackhi_epi32(t0, t2);
+	__m128i u2 = _mm_unpacklo_epi32(t1, t3), u3 = _mm_unpackhi_epi32(t1, t3);
+	__m128i u4 = _mm_unpacklo_epi32(t4, t6), u5 = _mm_unpackhi_epi32(t4, t6);
+	__m128i u6 = _mm_unpacklo_epi32(t5, t7), u7 = _mm_unpackhi_epi32(t5, t7);
+	r[0] = _mm_unpacklo_epi64(u0, u4);
+	r[1] = _mm_unpackhi_epi64(u0, u4);
+	r[2] = _mm_unpacklo_epi64(u1, u5);
+	r[3] = _mm_unpackhi_epi64(u1, u5);
+	r[4] = _mm_unpacklo_epi64(u2, u6);
+	r[5] = _mm_unpackhi_epi64(u2, u6);
+	r[6] = _mm_unpacklo_epi64(u3, u7);
+	r[7] = _mm_unpackhi_epi64(u3, u7);
+}
+
+inline void transpose8x8_u32(__m256i r[8]) {
+	__m256i t0 = _mm256_unpacklo_epi32(r[0], r[1]), t1 = _mm256_unpackhi_epi32(r[0], r[1]);
+	__m256i t2 = _mm256_unpacklo_epi32(r[2], r[3]), t3 = _mm256_unpackhi_epi32(r[2], r[3]);
+	__m256i t4 = _mm256_unpacklo_epi32(r[4], r[5]), t5 = _mm256_unpackhi_epi32(r[4], r[5]);
+	__m256i t6 = _mm256_unpacklo_epi32(r[6], r[7]), t7 = _mm256_unpackhi_epi32(r[6], r[7]);
+	__m256i u0 = _mm256_unpacklo_epi64(t0, t2), u1 = _mm256_unpackhi_epi64(t0, t2);
+	__m256i u2 = _mm256_unpacklo_epi64(t1, t3), u3 = _mm256_unpackhi_epi64(t1, t3);
+	__m256i u4 = _mm256_unpacklo_epi64(t4, t6), u5 = _mm256_unpackhi_epi64(t4, t6);
+	__m256i u6 = _mm256_unpacklo_epi64(t5, t7), u7 = _mm256_unpackhi_epi64(t5, t7);
+	r[0] = _mm256_permute2x128_si256(u0, u4, 0x20);
+	r[1] = _mm256_permute2x128_si256(u1, u5, 0x20);
+	r[2] = _mm256_permute2x128_si256(u2, u6, 0x20);
+	r[3] = _mm256_permute2x128_si256(u3, u7, 0x20);
+	r[4] = _mm256_permute2x128_si256(u0, u4, 0x31);
+	r[5] = _mm256_permute2x128_si256(u1, u5, 0x31);
+	r[6] = _mm256_permute2x128_si256(u2, u6, 0x31);
+	r[7] = _mm256_permute2x128_si256(u3, u7, 0x31);
+}
+
+// Diagonal wavefront MED decode over consecutive gradient rows. `buf[r][r..r+len-1]` holds unzigzagged residuals on
+// entry and decoded keys on exit. `prev_pad` holds the row above row zero, and `left`/`corner` supply the prior
+// strip boundary when `cont` is true.
+inline void wavefront_grad_u8(uint8_t buf[8][272], const uint8_t *prev_pad, uint32_t len, uint8_t mask, bool cont,
+                              const uint8_t left[8], const uint8_t corner[8]) {
+	const __m128i vmask = _mm_set1_epi8(char(mask));
+	const __m128i vleft = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(left));
+	const __m128i vcorner = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(corner));
+	__m128i       a = _mm_setzero_si128(), c = _mm_setzero_si128();
+	const uint32_t steps = (len + 7u + 7u) & ~7u;
+	for (uint32_t t0 = 0; t0 < steps; t0 += 8) {
+		__m128i v[8];
+		for (int r = 0; r < 8; ++r) v[r] = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(buf[r] + t0));
+		transpose8x8_u8(v);
+		for (int k = 0; k < 8; ++k) {
+			__m128i b = _mm_or_si128(_mm_slli_si128(a, 1), _mm_cvtsi32_si128(int(prev_pad[t0 + uint32_t(k)])));
+			if (t0 == 0) {
+				__m128i lm = _mm_cmpeq_epi8(_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1),
+				                            _mm_set1_epi8(char(k)));
+				if (cont) {
+					a = _mm_blendv_epi8(a, vleft, lm);
+					c = _mm_blendv_epi8(c, vcorner, lm);
+				} else {
+					a = _mm_blendv_epi8(a, b, lm);
+				}
+			}
+			__m128i lo = _mm_min_epu8(a, b), hi = _mm_max_epu8(a, b);
+			__m128i pred = _mm_sub_epi8(_mm_add_epi8(a, b), _mm_min_epu8(_mm_max_epu8(c, lo), hi));
+			__m128i val = _mm_and_si128(_mm_add_epi8(pred, v[k]), vmask);
+			c = b;
+			a = val;
+			v[k] = val;
+		}
+		transpose8x8_u8(v);
+		for (int r = 0; r < 8; ++r) _mm_storel_epi64(reinterpret_cast<__m128i *>(buf[r] + t0), v[r]);
+	}
+}
+
+inline void wavefront_grad_u16(uint16_t buf[8][272], const uint16_t *prev_pad, uint32_t len, uint16_t mask, bool cont,
+                               const uint16_t left[8], const uint16_t corner[8]) {
+	const __m128i vmask = _mm_set1_epi16(int16_t(mask));
+	const __m128i vleft = _mm_loadu_si128(reinterpret_cast<const __m128i *>(left));
+	const __m128i vcorner = _mm_loadu_si128(reinterpret_cast<const __m128i *>(corner));
+	__m128i       a = _mm_setzero_si128(), c = _mm_setzero_si128();
+	const uint32_t steps = (len + 7u + 7u) & ~7u;
+	for (uint32_t t0 = 0; t0 < steps; t0 += 8) {
+		__m128i v[8];
+		for (int r = 0; r < 8; ++r) v[r] = _mm_loadu_si128(reinterpret_cast<const __m128i *>(buf[r] + t0));
+		transpose8x8_u16(v);
+		for (int k = 0; k < 8; ++k) {
+			__m128i b = _mm_or_si128(_mm_slli_si128(a, 2), _mm_cvtsi32_si128(int(prev_pad[t0 + uint32_t(k)])));
+			if (t0 == 0) {
+				__m128i lm = _mm_cmpeq_epi16(_mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7), _mm_set1_epi16(int16_t(k)));
+				if (cont) {
+					a = _mm_blendv_epi8(a, vleft, lm);
+					c = _mm_blendv_epi8(c, vcorner, lm);
+				} else {
+					a = _mm_blendv_epi8(a, b, lm);
+				}
+			}
+			__m128i lo = _mm_min_epu16(a, b), hi = _mm_max_epu16(a, b);
+			__m128i pred = _mm_sub_epi16(_mm_add_epi16(a, b), _mm_min_epu16(_mm_max_epu16(c, lo), hi));
+			__m128i val = _mm_and_si128(_mm_add_epi16(pred, v[k]), vmask);
+			c = b;
+			a = val;
+			v[k] = val;
+		}
+		transpose8x8_u16(v);
+		for (int r = 0; r < 8; ++r) _mm_storeu_si128(reinterpret_cast<__m128i *>(buf[r] + t0), v[r]);
+	}
+}
+
+inline void wavefront_grad_u32(uint32_t buf[8][272], const uint32_t *prev_pad, uint32_t len, uint32_t mask, bool cont,
+                               const uint32_t left[8], const uint32_t corner[8]) {
+	const __m256i vmask = _mm256_set1_epi32(int32_t(mask));
+	const __m256i vleft = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(left));
+	const __m256i vcorner = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(corner));
+	__m256i       a = _mm256_setzero_si256(), c = _mm256_setzero_si256();
+	const uint32_t steps = (len + 7u + 7u) & ~7u;
+	for (uint32_t t0 = 0; t0 < steps; t0 += 8) {
+		__m256i v[8];
+		for (int r = 0; r < 8; ++r) v[r] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(buf[r] + t0));
+		transpose8x8_u32(v);
+		for (int k = 0; k < 8; ++k) {
+			__m256i prev_lane = _mm256_permute2x128_si256(a, a, 0x08);
+			__m256i b = _mm256_alignr_epi8(a, prev_lane, 12);
+			b = _mm256_or_si256(b, _mm256_zextsi128_si256(_mm_cvtsi32_si128(int(prev_pad[t0 + uint32_t(k)]))));
+			if (t0 == 0) {
+				__m256i lm = _mm256_cmpeq_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(k));
+				if (cont) {
+					a = _mm256_blendv_epi8(a, vleft, lm);
+					c = _mm256_blendv_epi8(c, vcorner, lm);
+				} else {
+					a = _mm256_blendv_epi8(a, b, lm);
+				}
+			}
+			__m256i lo = _mm256_min_epu32(a, b), hi = _mm256_max_epu32(a, b);
+			__m256i pred = _mm256_sub_epi32(_mm256_add_epi32(a, b), _mm256_min_epu32(_mm256_max_epu32(c, lo), hi));
+			__m256i val = _mm256_and_si256(_mm256_add_epi32(pred, v[k]), vmask);
+			c = b;
+			a = val;
+			v[k] = val;
+		}
+		transpose8x8_u32(v);
+		for (int r = 0; r < 8; ++r) _mm256_storeu_si256(reinterpret_cast<__m256i *>(buf[r] + t0), v[r]);
+	}
+}
+#endif
+
 // Turns the coded samples of one row back into keys, in place.
 template <class W> inline void unpredict_row(unsigned predictor, W *cur, const W *prev, uint32_t w, W mask) {
-	W first = prev ? prev[0] : W(0);
+	W        first = prev ? prev[0] : W(0);
+	uint32_t x = 0;
 	if (predictor == 0) {
-		for (uint32_t x = 0; x < w; ++x) cur[x] = W(unzigzag<W>(cur[x]) & mask);
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) == 1) {
+			unzigzag_row_u8_avx2(cur, w);
+			if (mask != 0xFFu) {
+				__m256i vm = _mm256_set1_epi8(char(mask));
+				for (; x + 32 <= w; x += 32)
+					_mm256_storeu_si256(reinterpret_cast<__m256i *>(cur + x),
+					                    _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x)), vm));
+				for (; x < w; ++x) cur[x] = W(cur[x] & mask);
+			}
+			return;
+		} else if constexpr (sizeof(W) == 2) {
+			unzigzag_row_u16_avx2(cur, w);
+			if (mask != 0xFFFFu) {
+				__m256i vm = _mm256_set1_epi16(int16_t(mask));
+				for (; x + 16 <= w; x += 16)
+					_mm256_storeu_si256(reinterpret_cast<__m256i *>(cur + x),
+					                    _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x)), vm));
+				for (; x < w; ++x) cur[x] = W(cur[x] & mask);
+			}
+			return;
+		} else if constexpr (sizeof(W) == 4) {
+			unzigzag_row_u32_avx2(cur, w);
+			if (mask != 0xFFFFFFFFu) {
+				__m256i vm = _mm256_set1_epi32(int32_t(mask));
+				for (; x + 8 <= w; x += 8)
+					_mm256_storeu_si256(reinterpret_cast<__m256i *>(cur + x),
+					                    _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x)), vm));
+				for (; x < w; ++x) cur[x] = W(cur[x] & mask);
+			}
+			return;
+		}
+#endif
+		for (; x < w; ++x) cur[x] = W(unzigzag<W>(cur[x]) & mask);
 	} else if (predictor == 1 || !prev) {
 		W left = first;
-		for (uint32_t x = 0; x < w; ++x) cur[x] = left = W((left + unzigzag<W>(cur[x])) & mask);
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) == 1) {
+			unzigzag_row_u8_avx2(cur, w);
+			const __m128i vm = _mm_set1_epi8(char(mask));
+			const __m128i last15 = _mm_set1_epi8(15);
+			__m128i       carry = _mm_set1_epi8(char(left));
+			for (; x + 16 <= w; x += 16) {
+				__m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i *>(cur + x));
+				s = _mm_add_epi8(s, _mm_slli_si128(s, 1));
+				s = _mm_add_epi8(s, _mm_slli_si128(s, 2));
+				s = _mm_add_epi8(s, _mm_slli_si128(s, 4));
+				s = _mm_add_epi8(s, _mm_slli_si128(s, 8));
+				s = _mm_add_epi8(s, carry);
+				_mm_storeu_si128(reinterpret_cast<__m128i *>(cur + x), _mm_and_si128(s, vm));
+				carry = _mm_shuffle_epi8(s, last15);
+			}
+			if (x > 0) left = cur[x - 1];
+			for (; x < w; ++x) cur[x] = left = W((left + cur[x]) & mask);
+			return;
+		} else if constexpr (sizeof(W) == 2) {
+			unzigzag_row_u16_avx2(cur, w);
+			const __m128i vm = _mm_set1_epi16(int16_t(mask));
+			const __m128i last7 = _mm_setr_epi8(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15);
+			__m128i       carry = _mm_set1_epi16(int16_t(left));
+			for (; x + 8 <= w; x += 8) {
+				__m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i *>(cur + x));
+				s = _mm_add_epi16(s, _mm_slli_si128(s, 2));
+				s = _mm_add_epi16(s, _mm_slli_si128(s, 4));
+				s = _mm_add_epi16(s, _mm_slli_si128(s, 8));
+				s = _mm_add_epi16(s, carry);
+				_mm_storeu_si128(reinterpret_cast<__m128i *>(cur + x), _mm_and_si128(s, vm));
+				carry = _mm_shuffle_epi8(s, last7);
+			}
+			if (x > 0) left = cur[x - 1];
+			for (; x < w; ++x) cur[x] = left = W((left + cur[x]) & mask);
+			return;
+		} else if constexpr (sizeof(W) == 4) {
+			unzigzag_row_u32_avx2(cur, w);
+			const __m128i vm = _mm_set1_epi32(int32_t(mask));
+			__m128i       carry = _mm_set1_epi32(int32_t(left));
+			for (; x + 4 <= w; x += 4) {
+				__m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i *>(cur + x));
+				s = _mm_add_epi32(s, _mm_slli_si128(s, 4));
+				s = _mm_add_epi32(s, _mm_slli_si128(s, 8));
+				s = _mm_add_epi32(s, carry);
+				_mm_storeu_si128(reinterpret_cast<__m128i *>(cur + x), _mm_and_si128(s, vm));
+				carry = _mm_shuffle_epi32(s, 0xFF);
+			}
+			if (x > 0) left = cur[x - 1];
+			for (; x < w; ++x) cur[x] = left = W((left + cur[x]) & mask);
+			return;
+		}
+#endif
+		for (; x < w; ++x) cur[x] = left = W((left + unzigzag<W>(cur[x])) & mask);
 	} else if (predictor == 2) {
-		for (uint32_t x = 0; x < w; ++x) cur[x] = W((prev[x] + unzigzag<W>(cur[x])) & mask);
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) == 1) {
+			unzigzag_row_u8_avx2(cur, w);
+			const __m256i vm = _mm256_set1_epi8(char(mask));
+			for (; x + 32 <= w; x += 32) {
+				__m256i s = _mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x)),
+				                            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x)));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(cur + x), _mm256_and_si256(s, vm));
+			}
+			for (; x < w; ++x) cur[x] = W((prev[x] + cur[x]) & mask);
+			return;
+		} else if constexpr (sizeof(W) == 2) {
+			unzigzag_row_u16_avx2(cur, w);
+			const __m256i vm = _mm256_set1_epi16(int16_t(mask));
+			for (; x + 16 <= w; x += 16) {
+				__m256i s = _mm256_add_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x)),
+				                             _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x)));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(cur + x), _mm256_and_si256(s, vm));
+			}
+			for (; x < w; ++x) cur[x] = W((prev[x] + cur[x]) & mask);
+			return;
+		} else if constexpr (sizeof(W) == 4) {
+			unzigzag_row_u32_avx2(cur, w);
+			const __m256i vm = _mm256_set1_epi32(int32_t(mask));
+			for (; x + 8 <= w; x += 8) {
+				__m256i s = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(prev + x)),
+				                             _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cur + x)));
+				_mm256_storeu_si256(reinterpret_cast<__m256i *>(cur + x), _mm256_and_si256(s, vm));
+			}
+			for (; x < w; ++x) cur[x] = W((prev[x] + cur[x]) & mask);
+			return;
+		}
+#endif
+		for (; x < w; ++x) cur[x] = W((prev[x] + unzigzag<W>(cur[x])) & mask);
 	} else {
 		cur[0] = W((first + unzigzag<W>(cur[0])) & mask);
-		for (uint32_t x = 1; x < w; ++x)
+		for (x = 1; x < w; ++x)
 			cur[x] = W((gradient<W>(cur[x - 1], prev[x], prev[x - 1], mask) + unzigzag<W>(cur[x])) & mask);
 	}
 }
 
 // Packs the top `rem` bits of each coded sample of a row into bytes, low bits first.
 template <class W> inline void pack_top(const W *coded, uint32_t w, unsigned shift, unsigned rem, uint8_t *dst) {
+	uint32_t x = 0;
+	if (rem == 1) {
+		for (; x + 8 <= w; x += 8) {
+			*dst++ = uint8_t(((coded[x + 0] >> shift) & 1u) | (((coded[x + 1] >> shift) & 1u) << 1) |
+			                 (((coded[x + 2] >> shift) & 1u) << 2) | (((coded[x + 3] >> shift) & 1u) << 3) |
+			                 (((coded[x + 4] >> shift) & 1u) << 4) | (((coded[x + 5] >> shift) & 1u) << 5) |
+			                 (((coded[x + 6] >> shift) & 1u) << 6) | (((coded[x + 7] >> shift) & 1u) << 7));
+		}
+	} else if (rem == 2) {
+		for (; x + 4 <= w; x += 4) {
+			*dst++ = uint8_t(((coded[x + 0] >> shift) & 3u) | (((coded[x + 1] >> shift) & 3u) << 2) |
+			                 (((coded[x + 2] >> shift) & 3u) << 4) | (((coded[x + 3] >> shift) & 3u) << 6));
+		}
+	} else if (rem == 3) {
+		for (; x + 8 <= w; x += 8, dst += 3) {
+			uint32_t v = uint32_t((coded[x + 0] >> shift) & 7u) | (uint32_t((coded[x + 1] >> shift) & 7u) << 3) |
+			             (uint32_t((coded[x + 2] >> shift) & 7u) << 6) | (uint32_t((coded[x + 3] >> shift) & 7u) << 9) |
+			             (uint32_t((coded[x + 4] >> shift) & 7u) << 12) | (uint32_t((coded[x + 5] >> shift) & 7u) << 15) |
+			             (uint32_t((coded[x + 6] >> shift) & 7u) << 18) | (uint32_t((coded[x + 7] >> shift) & 7u) << 21);
+			dst[0] = uint8_t(v);
+			dst[1] = uint8_t(v >> 8);
+			dst[2] = uint8_t(v >> 16);
+		}
+	} else if (rem == 4) {
+		for (; x + 2 <= w; x += 2) {
+			*dst++ = uint8_t(((coded[x + 0] >> shift) & 15u) | (((coded[x + 1] >> shift) & 15u) << 4));
+		}
+	}
 	uint32_t acc = 0, field = (1u << rem) - 1;
 	unsigned have = 0;
-	for (uint32_t x = 0; x < w; ++x) {
+	for (; x < w; ++x) {
 		acc |= (uint32_t(coded[x] >> shift) & field) << have;
 		have += rem;
 		while (have >= 8) {
@@ -577,9 +1648,49 @@ template <class W> inline void pack_top(const W *coded, uint32_t w, unsigned shi
 }
 
 template <class W> inline void unpack_top(const uint8_t *src, uint32_t w, unsigned shift, unsigned rem, W *coded) {
+	uint32_t x = 0;
+	if (rem == 1) {
+		for (; x + 8 <= w; x += 8) {
+			uint8_t b = *src++;
+			coded[x + 0] = W(coded[x + 0] | W(W(b & 1u) << shift));
+			coded[x + 1] = W(coded[x + 1] | W(W((b >> 1) & 1u) << shift));
+			coded[x + 2] = W(coded[x + 2] | W(W((b >> 2) & 1u) << shift));
+			coded[x + 3] = W(coded[x + 3] | W(W((b >> 3) & 1u) << shift));
+			coded[x + 4] = W(coded[x + 4] | W(W((b >> 4) & 1u) << shift));
+			coded[x + 5] = W(coded[x + 5] | W(W((b >> 5) & 1u) << shift));
+			coded[x + 6] = W(coded[x + 6] | W(W((b >> 6) & 1u) << shift));
+			coded[x + 7] = W(coded[x + 7] | W(W((b >> 7) & 1u) << shift));
+		}
+	} else if (rem == 2) {
+		for (; x + 4 <= w; x += 4) {
+			uint8_t b = *src++;
+			coded[x + 0] = W(coded[x + 0] | W(W(b & 3u) << shift));
+			coded[x + 1] = W(coded[x + 1] | W(W((b >> 2) & 3u) << shift));
+			coded[x + 2] = W(coded[x + 2] | W(W((b >> 4) & 3u) << shift));
+			coded[x + 3] = W(coded[x + 3] | W(W((b >> 6) & 3u) << shift));
+		}
+	} else if (rem == 3) {
+		for (; x + 8 <= w; x += 8, src += 3) {
+			uint32_t v = uint32_t(src[0]) | (uint32_t(src[1]) << 8) | (uint32_t(src[2]) << 16);
+			coded[x + 0] = W(coded[x + 0] | W(W(v & 7u) << shift));
+			coded[x + 1] = W(coded[x + 1] | W(W((v >> 3) & 7u) << shift));
+			coded[x + 2] = W(coded[x + 2] | W(W((v >> 6) & 7u) << shift));
+			coded[x + 3] = W(coded[x + 3] | W(W((v >> 9) & 7u) << shift));
+			coded[x + 4] = W(coded[x + 4] | W(W((v >> 12) & 7u) << shift));
+			coded[x + 5] = W(coded[x + 5] | W(W((v >> 15) & 7u) << shift));
+			coded[x + 6] = W(coded[x + 6] | W(W((v >> 18) & 7u) << shift));
+			coded[x + 7] = W(coded[x + 7] | W(W((v >> 21) & 7u) << shift));
+		}
+	} else if (rem == 4) {
+		for (; x + 2 <= w; x += 2) {
+			uint8_t b = *src++;
+			coded[x + 0] = W(coded[x + 0] | W(W(b & 15u) << shift));
+			coded[x + 1] = W(coded[x + 1] | W(W(b >> 4) << shift));
+		}
+	}
 	uint32_t acc = 0, field = (1u << rem) - 1;
 	unsigned have = 0;
-	for (uint32_t x = 0; x < w; ++x) {
+	for (; x < w; ++x) {
 		while (have < rem) {
 			acc |= uint32_t(*src++) << have;
 			have += 8;
@@ -590,80 +1701,304 @@ template <class W> inline void unpack_top(const uint8_t *src, uint32_t w, unsign
 	}
 }
 
+template <class W>
+inline void scatter_planes(const W *row, uint32_t w, unsigned full, uint8_t *planes, uint64_t pixels, uint32_t y) {
+	if (full == 1) {
+		uint8_t *dst = planes + uint64_t(y) * w;
+		if constexpr (sizeof(W) == 1) {
+			std::memcpy(dst, row, w);
+		} else {
+			for (uint32_t x = 0; x < w; ++x) dst[x] = uint8_t(row[x]);
+		}
+		return;
+	}
+	if (full == 2) {
+		uint8_t *p0 = planes + uint64_t(y) * w;
+		uint8_t *p1 = p0 + pixels;
+		uint32_t x = 0;
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) == 2) {
+			const __m256i shuf = _mm256_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+			                                      0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+			for (; x + 16 <= w; x += 16) {
+				__m256i s = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + x)), shuf);
+				__m256i p = _mm256_permute4x64_epi64(s, 0xD8);
+				_mm_storeu_si128(reinterpret_cast<__m128i *>(p0 + x), _mm256_castsi256_si128(p));
+				_mm_storeu_si128(reinterpret_cast<__m128i *>(p1 + x), _mm256_extracti128_si256(p, 1));
+			}
+		}
+#endif
+		for (; x < w; ++x) {
+			uint32_t v = uint32_t(row[x]);
+			p0[x] = uint8_t(v);
+			p1[x] = uint8_t(v >> 8);
+		}
+		return;
+	}
+	if (full == 4) {
+		uint8_t *p0 = planes + uint64_t(y) * w, *p1 = p0 + pixels, *p2 = p1 + pixels, *p3 = p2 + pixels;
+		uint32_t x = 0;
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) == 4) {
+			const __m256i shuf = _mm256_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+			                                      0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+			for (; x + 8 <= w; x += 8) {
+				__m256i s = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + x)), shuf);
+				__m128i a = _mm256_castsi256_si128(s), b = _mm256_extracti128_si256(s, 1);
+				__m128i u0 = _mm_unpacklo_epi32(a, b), u1 = _mm_unpackhi_epi32(a, b);
+				_mm_storel_epi64(reinterpret_cast<__m128i *>(p0 + x), u0);
+				_mm_storel_epi64(reinterpret_cast<__m128i *>(p1 + x), _mm_srli_si128(u0, 8));
+				_mm_storel_epi64(reinterpret_cast<__m128i *>(p2 + x), u1);
+				_mm_storel_epi64(reinterpret_cast<__m128i *>(p3 + x), _mm_srli_si128(u1, 8));
+			}
+		}
+#endif
+		for (; x < w; ++x) {
+			uint32_t v = uint32_t(row[x]);
+			p0[x] = uint8_t(v);
+			p1[x] = uint8_t(v >> 8);
+			p2[x] = uint8_t(v >> 16);
+			p3[x] = uint8_t(v >> 24);
+		}
+		return;
+	}
+	for (unsigned k = 0; k < full; ++k) {
+		uint8_t *dst = planes + k * pixels + uint64_t(y) * w;
+		for (uint32_t x = 0; x < w; ++x) dst[x] = uint8_t(row[x] >> (8 * k));
+	}
+}
+
+template <class W>
+inline void gather_planes(const uint8_t *planes, uint64_t pixels, uint32_t y, uint32_t w, unsigned full, W *cur) {
+	if (full == 0) {
+		std::fill(cur, cur + w, W(0));
+		return;
+	}
+	if (full == 1) {
+		const uint8_t *src = planes + uint64_t(y) * w;
+		if constexpr (sizeof(W) == 1) {
+			std::memcpy(cur, src, w);
+		} else {
+			for (uint32_t x = 0; x < w; ++x) cur[x] = W(src[x]);
+		}
+		return;
+	}
+	if (full == 2) {
+		const uint8_t *p0 = planes + uint64_t(y) * w, *p1 = p0 + pixels;
+		uint32_t       x = 0;
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) == 2) {
+			for (; x + 16 <= w; x += 16) {
+				__m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p0 + x));
+				__m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + x));
+				_mm_storeu_si128(reinterpret_cast<__m128i *>(cur + x), _mm_unpacklo_epi8(lo, hi));
+				_mm_storeu_si128(reinterpret_cast<__m128i *>(cur + x + 8), _mm_unpackhi_epi8(lo, hi));
+			}
+		}
+#endif
+		for (; x < w; ++x) cur[x] = W(uint32_t(p0[x]) | (uint32_t(p1[x]) << 8));
+		return;
+	}
+	if (full == 4) {
+		const uint8_t *p0 = planes + uint64_t(y) * w, *p1 = p0 + pixels, *p2 = p1 + pixels, *p3 = p2 + pixels;
+		uint32_t       x = 0;
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) == 4) {
+			for (; x + 8 <= w; x += 8) {
+				__m128i b0 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(p0 + x));
+				__m128i b1 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(p1 + x));
+				__m128i b2 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(p2 + x));
+				__m128i b3 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(p3 + x));
+				__m128i w01 = _mm_unpacklo_epi8(b0, b1), w23 = _mm_unpacklo_epi8(b2, b3);
+				_mm_storeu_si128(reinterpret_cast<__m128i *>(cur + x), _mm_unpacklo_epi16(w01, w23));
+				_mm_storeu_si128(reinterpret_cast<__m128i *>(cur + x + 4), _mm_unpackhi_epi16(w01, w23));
+			}
+		}
+#endif
+		for (; x < w; ++x)
+			cur[x] = W(uint32_t(p0[x]) | (uint32_t(p1[x]) << 8) | (uint32_t(p2[x]) << 16) | (uint32_t(p3[x]) << 24));
+		return;
+	}
+	for (unsigned k = 0; k < full; ++k) {
+		const uint8_t *src = planes + k * pixels + uint64_t(y) * w;
+		if (k == 0) {
+			for (uint32_t x = 0; x < w; ++x) cur[x] = W(src[x]);
+		} else {
+			for (uint32_t x = 0; x < w; ++x) cur[x] = W(cur[x] | W(W(src[x]) << (8 * k)));
+		}
+	}
+}
+
 // Filters one channel into its section at `out`.
 template <class W>
 inline void predict_channel(const Grid &grid, const uint8_t *data, size_t ci, const Channel &ch, uint8_t *out) {
-	uint32_t       w = grid.width(), h = grid.height();
+	uint32_t w = grid.width(), h = grid.height();
 	if (w == 0) return;
-	uint64_t       pixels = uint64_t(w) * h;
-	unsigned       n = ch.bits, full = n / 8, rem = n % 8;
-	uint8_t       *planes = out + h, *top = planes + full * pixels;
-	uint64_t       top_row = (uint64_t(w) * rem + 7) / 8;
-	std::vector<W> rows[2] = {std::vector<W>(w), std::vector<W>(w)};
-	std::vector<W> coded[2] = {std::vector<W>(w), std::vector<W>(w)};
-	bool           mapped = has_order_map(ch.type);
+	uint64_t pixels = uint64_t(w) * h;
+	unsigned n = ch.bits, full = n / 8, rem = n % 8;
+	uint8_t *planes = out + h, *top = planes + full * pixels;
+	uint64_t top_row = (uint64_t(w) * rem + 7) / 8;
+	// Stack buffers avoid heap allocations for typical tile widths.
+	constexpr uint32_t kStack = 512;
+	W                  srow0[kStack + 1], srow1[kStack + 1], scoded[kStack];
+	std::vector<W>     hbuf;
+	W                 *r0 = srow0, *r1 = srow1, *coded = scoded;
+	if (w > kStack) {
+		hbuf.resize(size_t(w) * 3 + 2);
+		r0 = hbuf.data();
+		r1 = r0 + w + 1;
+		coded = r1 + w + 1;
+	}
+	bool mapped = has_order_map(ch.type);
 	for (uint32_t y = 0; y < h; ++y) {
-		W       *cur = rows[y & 1].data();
-		const W *prev = y ? rows[(y - 1) & 1].data() : nullptr;
+		W *cur = (y & 1 ? r1 : r0) + 1;
+		W *prev = y ? ((y - 1) & 1 ? r1 : r0) + 1 : nullptr;
 		grid.load_row(data, ci, y, cur);
-		if (mapped)
-			for (uint32_t x = 0; x < w; ++x) cur[x] = W(order_key(ch.type, n, cur[x]));
-		// `keep` names the buffer of the best row so far. Each new candidate goes to the other buffer.
-		unsigned best = 0, keep = 0;
-		uint64_t best_cost = predict_row<W>(0, cur, prev, w, n, coded[0].data());
-		// In the first row the other predictors all equal `left`.
-		unsigned last = prev ? kPredictors : 2;
-		for (unsigned p = 1; p < last; ++p) {
-			uint64_t cost = predict_row<W>(p, cur, prev, w, n, coded[keep ^ 1].data());
-			if (cost < best_cost) {
-				best_cost = cost;
-				best = p;
-				keep ^= 1;
+		if (mapped) order_key_row(ch.type, n, cur, w);
+		cur[-1] = prev ? prev[0] : W(0);
+		if (prev) prev[-1] = prev[0];
+		unsigned best = choose_predictor<W>(cur, prev, w, n);
+		out[y] = uint8_t(best);
+		if constexpr (sizeof(W) == 1) {
+			if (n == 8) {
+				encode_row<uint8_t>(best, cur, prev, w, 8, planes + uint64_t(y) * w);
+				continue;
 			}
 		}
-		out[y] = uint8_t(best);
-		const W *row = coded[keep].data();
-		for (unsigned k = 0; k < full; ++k) {
-			uint8_t *dst = planes + k * pixels + uint64_t(y) * w;
-			for (uint32_t x = 0; x < w; ++x) dst[x] = uint8_t(row[x] >> (8 * k));
-		}
-		if (rem) pack_top<W>(row, w, 8 * full, rem, top + y * top_row);
+		encode_row<W>(best, cur, prev, w, n, coded);
+		scatter_planes<W>(coded, w, full, planes, pixels, y);
+		if (rem) pack_top<W>(coded, w, 8 * full, rem, top + y * top_row);
 	}
 }
 
 // Inverts one section. False means that a predictor is not in the list.
 template <class W>
 inline bool unpredict_channel(const Grid &grid, const uint8_t *in, size_t ci, const Channel &ch, uint8_t *out) {
-	uint32_t       w = grid.width(), h = grid.height();
+	uint32_t w = grid.width(), h = grid.height();
 	if (w == 0) return true;
+	for (uint32_t y = 0; y < h; ++y)
+		if (in[y] >= kPredictors) return false;
 	uint64_t       pixels = uint64_t(w) * h;
 	unsigned       n = ch.bits, full = n / 8, rem = n % 8;
 	const uint8_t *planes = in + h, *top = planes + full * pixels;
 	uint64_t       top_row = (uint64_t(w) * rem + 7) / 8;
-	std::vector<W> rows[2] = {std::vector<W>(w), std::vector<W>(w)};
-	std::vector<W> raw(w);
-	bool           mapped = has_order_map(ch.type);
-	for (uint32_t y = 0; y < h; ++y) {
-		W       *cur = rows[y & 1].data();
-		const W *prev = y ? rows[(y - 1) & 1].data() : nullptr;
-		if (in[y] >= kPredictors) return false;
-		if (full == 0) std::fill(cur, cur + w, W(0));
-		for (unsigned k = 0; k < full; ++k) {
-			const uint8_t *src = planes + k * pixels + uint64_t(y) * w;
-			if (k == 0) {
-				for (uint32_t x = 0; x < w; ++x) cur[x] = W(src[x]);
-			} else {
-				for (uint32_t x = 0; x < w; ++x) cur[x] = W(cur[x] | W(W(src[x]) << (8 * k)));
+	W              mask = W(bit_mask(n));
+	constexpr uint32_t kStack = 512;
+	W                  srow0[kStack], srow1[kStack], sraw[kStack];
+	std::vector<W>     hbuf;
+	W                 *r0 = srow0, *r1 = srow1, *raw = sraw;
+	if (w > kStack) {
+		hbuf.resize(size_t(w) * 3);
+		r0 = hbuf.data();
+		r1 = r0 + w;
+		raw = r1 + w;
+	}
+	bool mapped = has_order_map(ch.type);
+	W   *prev = nullptr;
+	uint32_t y = 0;
+	while (y < h) {
+#if defined(__AVX2__)
+		if constexpr (sizeof(W) <= 4) {
+			if (y > 0 && w >= 8 && in[y] == 3) {
+				uint32_t run = 1;
+				while (run < 8 && y + run < h && in[y + run] == 3) ++run;
+				if (run >= 4) {
+					// Decode a run of consecutive gradient rows in fixed strips via diagonal wavefront SIMD.
+					constexpr uint32_t kStrip = 256;
+					alignas(32) W      wbuf[8][kStrip + 16];
+					alignas(32) W      prev_pad[kStrip + 16];
+					alignas(32) W      left[8] = {}, corner[8] = {};
+					// Unpack and unzigzag rows y..y+run-1 per strip (or full row when w <= kStrip).
+					W *row_ptrs[8];
+					std::vector<W> wide_res;
+					if (w > kStrip) {
+						wide_res.resize(size_t(run) * w);
+						for (uint32_t r = 0; r < run; ++r) {
+							row_ptrs[r] = wide_res.data() + size_t(r) * w;
+							gather_planes<W>(planes, pixels, y + r, w, full, row_ptrs[r]);
+							if (rem) unpack_top<W>(top + (y + r) * top_row, w, 8 * full, rem, row_ptrs[r]);
+							if constexpr (sizeof(W) == 1) unzigzag_row_u8_avx2(row_ptrs[r], w);
+							else if constexpr (sizeof(W) == 2) unzigzag_row_u16_avx2(row_ptrs[r], w);
+							else unzigzag_row_u32_avx2(row_ptrs[r], w);
+						}
+					}
+					W *last_row = (prev == r0) ? r1 : r0;
+					for (uint32_t x0 = 0; x0 < w; x0 += kStrip) {
+						uint32_t len = std::min(kStrip, w - x0);
+						std::memset(wbuf, 0, sizeof wbuf);
+						std::memset(prev_pad, 0, sizeof prev_pad);
+						std::memcpy(prev_pad, prev + x0, size_t(len) * sizeof(W));
+						if (w <= kStrip) {
+							for (uint32_t r = 0; r < run; ++r) {
+								W *dst = wbuf[r] + r;
+								gather_planes<W>(planes, pixels, y + r, len, full, dst);
+								if (rem) unpack_top<W>(top + (y + r) * top_row, len, 8 * full, rem, dst);
+								if constexpr (sizeof(W) == 1) unzigzag_row_u8_avx2(dst, len);
+								else if constexpr (sizeof(W) == 2) unzigzag_row_u16_avx2(dst, len);
+								else unzigzag_row_u32_avx2(dst, len);
+							}
+						} else {
+							for (uint32_t r = 0; r < run; ++r)
+								std::memcpy(wbuf[r] + r, row_ptrs[r] + x0, size_t(len) * sizeof(W));
+						}
+						if constexpr (sizeof(W) == 1)
+							wavefront_grad_u8(wbuf, prev_pad, len, mask, x0 > 0, left, corner);
+						else if constexpr (sizeof(W) == 2)
+							wavefront_grad_u16(wbuf, prev_pad, len, mask, x0 > 0, left, corner);
+						else
+							wavefront_grad_u32(wbuf, prev_pad, len, mask, x0 > 0, left, corner);
+						// Save boundary values for the next strip.
+						corner[0] = prev[x0 + len - 1];
+						for (uint32_t r = 0; r < run; ++r) {
+							left[r] = wbuf[r][r + len - 1];
+							if (r + 1 < 8) corner[r + 1] = left[r];
+						}
+						if (w <= kStrip) {
+							for (uint32_t r = 0; r < run; ++r) {
+								const W *src = wbuf[r] + r;
+								if (mapped) {
+									order_raw_row(ch.type, n, src, raw, w);
+									grid.store_row(out, ci, y + r, raw);
+								} else {
+									grid.store_row(out, ci, y + r, src);
+								}
+							}
+							std::memcpy(last_row, wbuf[run - 1] + (run - 1), size_t(w) * sizeof(W));
+						} else {
+							for (uint32_t r = 0; r < run; ++r)
+								std::memcpy(row_ptrs[r] + x0, wbuf[r] + r, size_t(len) * sizeof(W));
+						}
+					}
+					if (w > kStrip) {
+						for (uint32_t r = 0; r < run; ++r) {
+							if (mapped) {
+								order_raw_row(ch.type, n, row_ptrs[r], raw, w);
+								grid.store_row(out, ci, y + r, raw);
+							} else {
+								grid.store_row(out, ci, y + r, row_ptrs[r]);
+							}
+						}
+						std::memcpy(last_row, row_ptrs[run - 1], size_t(w) * sizeof(W));
+					}
+					prev = last_row;
+					y += run;
+					continue;
+				}
 			}
 		}
+#endif
+		W *cur = (prev == r0) ? r1 : r0;
+		gather_planes<W>(planes, pixels, y, w, full, cur);
 		if (rem) unpack_top<W>(top + y * top_row, w, 8 * full, rem, cur);
-		unpredict_row<W>(in[y], cur, prev, w, W(bit_mask(n)));
+		unpredict_row<W>(in[y], cur, prev, w, mask);
 		if (mapped) {
-			for (uint32_t x = 0; x < w; ++x) raw[x] = W(order_raw(ch.type, n, cur[x]));
-			grid.store_row(out, ci, y, raw.data());
+			order_raw_row(ch.type, n, cur, raw, w);
+			grid.store_row(out, ci, y, raw);
 		} else {
 			grid.store_row(out, ci, y, cur);
 		}
+		prev = cur;
+		++y;
 	}
 	return true;
 }
@@ -673,7 +2008,6 @@ inline bool unpredict_channel(const Grid &grid, const uint8_t *in, size_t ci, co
 inline std::vector<uint8_t> predict_encode(const Layer &layer, const Grid &grid, const uint8_t *data) {
 	uint32_t             w = grid.width(), h = grid.height();
 	std::vector<uint8_t> out(size_t(predict_size(layer, w, h)));
-	Layer                one;
 	uint64_t             pos = 0;
 	for (size_t ci = 0; ci < layer.channels.size(); ++ci) {
 		const Channel &ch = layer.channels[ci];
@@ -687,8 +2021,7 @@ inline std::vector<uint8_t> predict_encode(const Layer &layer, const Grid &grid,
 			detail::predict_channel<uint32_t>(grid, data, ci, ch, section);
 		else
 			detail::predict_channel<uint64_t>(grid, data, ci, ch, section);
-		one.channels.assign(1, ch);
-		pos += predict_size(one, w, h);
+		pos += detail::section_size(ch.bits, w, h);
 	}
 	return out;
 }
@@ -697,7 +2030,6 @@ inline std::vector<uint8_t> predict_encode(const Layer &layer, const Grid &grid,
 inline bool predict_decode(const Layer &layer, const Grid &grid, const uint8_t *in, uint64_t length, uint8_t *out) {
 	uint32_t w = grid.width(), h = grid.height();
 	if (length != predict_size(layer, w, h)) return false;
-	Layer    one;
 	uint64_t pos = 0;
 	for (size_t ci = 0; ci < layer.channels.size(); ++ci) {
 		const Channel &ch = layer.channels[ci];
@@ -713,8 +2045,7 @@ inline bool predict_decode(const Layer &layer, const Grid &grid, const uint8_t *
 		else
 			ok = detail::unpredict_channel<uint64_t>(grid, section, ci, ch, out);
 		if (!ok) return false;
-		one.channels.assign(1, ch);
-		pos += predict_size(one, w, h);
+		pos += detail::section_size(ch.bits, w, h);
 	}
 	return true;
 }
@@ -1809,25 +3140,7 @@ public:
 	// Writes the file header at once. Tiles follow in the order of the calls, and finish() writes the directory.
 	Writer(binpazer::WriteFn write, Image image, WriterOptions options = {}, binpazer::SeekFn seek = {})
 		: image_(std::move(image)), opt_(std::move(options)) {
-		for (Layer &l : image_.layers) {
-			l.tile_width = refimg::tile_width(l);
-			l.tile_height = refimg::tile_height(l);
-
-		}
-		std::string err = check_image(image_);
-		if (!err.empty()) {
-			fail(Status::Invalid, err);
-			return;
-		}
-		tiles_.resize(image_.layers.size());
-		for (size_t i = 0; i < image_.layers.size(); ++i) {
-			uint64_t count = tile_total(image_.layers[i]);
-			if (count > 0x1FFFFFFFull) {
-				fail(Status::Invalid, "layer " + std::to_string(i) + ": the tile table is too large");
-				return;
-			}
-			tiles_[i].assign(size_t(count), 0);
-		}
+		if (!init_image()) return;
 		// A writer that cannot seek declares the compression version before the first block.
 		uint16_t minor = (opt_.codec != 0 && !seek) ? BINPAZER_VERSION_MINOR_COMPRESSION : BINPAZER_VERSION_MINOR;
 		std::vector<binpazer::TypeDef> defs = {
@@ -1835,6 +3148,21 @@ public:
 			{kTileTypeId, kTileGuid, "ImageTile"},
 		};
 		w_.emplace(std::move(write), opt_.writer_guid, opt_.writer_name, defs, std::move(seek), minor);
+		wp_ = &*w_;
+		check_container();
+	}
+
+	// Embeds an image inside an existing non-appendable binpazer::Writer whose Block Type
+	// Table registers ImageDirectory and ImageTile. finish() leaves write_index()/end() to the caller.
+	Writer(binpazer::Writer &shared, Image image, WriterOptions options = {}, uint16_t dir_type_id = kDirectoryTypeId,
+	       uint16_t tile_type_id = kTileTypeId)
+		: image_(std::move(image)), opt_(std::move(options)), wp_(&shared), dir_type_id_(dir_type_id),
+		  tile_type_id_(tile_type_id) {
+		if (shared.appendable()) {
+			fail(Status::Invalid, "an refimg file is not appendable");
+			return;
+		}
+		if (!init_image()) return;
 		check_container();
 	}
 
@@ -1873,7 +3201,7 @@ public:
 			with_rans = false;
 		}
 		bool     real_codec = opt_.codec != 0 && opt_.codec != binpazer::codec::Stored;
-		uint64_t at = w_->offset();
+		uint64_t at = wp_->offset();
 		uint16_t flags = binpazer::flag::Critical | (opt_.crc ? binpazer::flag::HasCrc : 0);
 		std::optional<std::vector<uint8_t>> enc_plain, enc_predict;
 		if (real_codec && (with_plain || with_predict)) {
@@ -1899,14 +3227,14 @@ public:
 		const void *body = predict ? filtered.data() : data;
 		uint64_t    body_len = predict ? filtered.size() : len;
 		if (use == Filter::Rans) {
-			w_->block(kTileTypeId, flags, coded.data(), coded.size());
+			wp_->block(tile_type_id_, flags, coded.data(), coded.size());
 		} else if (opt_.codec == 0) {
-			w_->block(kTileTypeId, flags, body, body_len);
+			wp_->block(tile_type_id_, flags, body, body_len);
 		} else if (!real_codec) {
-			w_->compressed_block(kTileTypeId, flags, opt_.codec, body, body_len, body_len);
+			wp_->compressed_block(tile_type_id_, flags, opt_.codec, body, body_len, body_len);
 		} else {
 			const std::vector<uint8_t> &enc = predict ? *enc_predict : *enc_plain;
-			w_->compressed_block(kTileTypeId, flags, opt_.codec, enc.data(), enc.size(), body_len);
+			wp_->compressed_block(tile_type_id_, flags, opt_.codec, enc.data(), enc.size(), body_len);
 		}
 		if (check_container() != Status::Ok) return status_;
 		*entry = at | uint64_t(use);
@@ -1974,14 +3302,37 @@ public:
 		auto dir = build_directory(image_, tiles_);
 		if (!dir || dir->size() > 0xFFFFFFFFull) return fail(Status::Invalid, "the directory is too large");
 		uint16_t flags = binpazer::flag::Critical | (opt_.crc ? binpazer::flag::HasCrc : 0);
-		w_->block(kDirectoryTypeId, flags, dir->data(), dir->size());
-		w_->write_index();
-		w_->end();
+		wp_->block(dir_type_id_, flags, dir->data(), dir->size());
+		if (w_) {
+			wp_->write_index();
+			wp_->end();
+		}
 		finished_ = true;
 		return check_container();
 	}
 
 private:
+	bool init_image() {
+		for (Layer &l : image_.layers) {
+			l.tile_width = refimg::tile_width(l);
+			l.tile_height = refimg::tile_height(l);
+		}
+		std::string err = check_image(image_);
+		if (!err.empty()) {
+			fail(Status::Invalid, err);
+			return false;
+		}
+		tiles_.resize(image_.layers.size());
+		for (size_t i = 0; i < image_.layers.size(); ++i) {
+			uint64_t count = tile_total(image_.layers[i]);
+			if (count > 0x1FFFFFFFull) {
+				fail(Status::Invalid, "layer " + std::to_string(i) + ": the tile table is too large");
+				return false;
+			}
+			tiles_[i].assign(size_t(count), 0);
+		}
+		return true;
+	}
 	Status guard() {
 		if (status_ != Status::Ok) return status_;
 		if (finished_) return misuse("the file is finished");
@@ -2000,7 +3351,7 @@ private:
 		return status_;
 	}
 	Status check_container() {
-		if (w_ && !w_->ok()) fail(Status::Io, "binpazer writer error " + std::to_string(int(w_->status())));
+		if (wp_ && !wp_->ok()) fail(Status::Io, "binpazer writer error " + std::to_string(int(wp_->status())));
 		return status_;
 	}
 	// Returns the tile table entry, or nothing with the reason in `why`.
@@ -2017,6 +3368,9 @@ private:
 	Image                              image_;
 	WriterOptions                      opt_;
 	std::optional<binpazer::Writer>    w_;
+	binpazer::Writer                  *wp_ = nullptr;
+	uint16_t                           dir_type_id_ = kDirectoryTypeId;
+	uint16_t                           tile_type_id_ = kTileTypeId;
 	std::vector<std::vector<uint64_t>> tiles_;
 	Status                             status_ = Status::Ok;
 	std::string                        error_;
