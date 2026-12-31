@@ -130,7 +130,13 @@ opt.codecs = binpazer_codecs();
 Writer w(file.writer(), img, opt, file.seeker());
 ```
 
-Build with `-O3`. The filter is plain loops that the compiler turns into vector code at that level.
+A layer can name its coding in place of that choice. The rANS filter needs no codec library:
+
+```cpp
+color.filter = Filter::Rans;                  // rANS tiles: no codec, and a compute shader decodes them
+```
+
+Build with `-O3`. The filters are plain loops that the compiler turns into vector code at that level.
 
 ## GPU
 
