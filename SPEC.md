@@ -1,0 +1,403 @@
+# imgpazer -- a layered image format with free sample formats
+
+imgpazer stores an image as named layers of named channels. Each channel selects its own sample type and its own bit width. A layer covers any rectangle of the canvas, and a layer can leave tiles out.
+
+An imgpazer file is a [binpazer](https://github.com/wow-look-at-my/bin-file-fmt/blob/master/SPEC.md) file. binpazer gives the file header, the block walk, the checksums, the compression and the index. This document defines the image blocks and nothing else.
+
+_Headings in this document are unnumbered on purpose. Refer to a section by its name._
+
+## Design goals
+
+- **No floor on the sample size.** A channel holds any width from one bit up to a full machine word. A mask does not pay for a half float.
+- **Layers are independent.** Each layer has its own rectangle, its own tile grid, its own channel list and its own packing.
+- **Sparse by construction.** A layer stores only the tiles that a writer gives it. An absent tile reads as a fill value.
+- **A GPU reads the file as it is.** Every record is a fixed size and every field sits on a word boundary. A shader finds a sample with integer arithmetic on the file bytes.
+- **One container for the org.** The file is a normal binpazer file. Every binpazer tool walks it, lists it and validates its blocks.
+
+## Conventions
+
+The conventions of binpazer apply: little-endian integers, natural alignment, the `u8` to `u64`, `i32` and `string` types. This document adds the terms below.
+
+| Term | Meaning |
+|---|---|
+| canvas | the rectangle `[0, width) x [0, height)` that the image shows |
+| layer | a named grid of pixels at a position on the canvas |
+| channel | one named component of each pixel of a layer |
+| sample | the value of one channel at one pixel |
+| raw sample | the bits of a sample as an unsigned integer |
+| tile | a rectangle of a layer whose samples are stored together in one block |
+| directory offset | a byte offset from the start of the Image Directory payload |
+
+The x axis goes right and the y axis goes down. The top left pixel of the canvas is `(0, 0)`.
+
+## File layout
+
+```
++-------------------------------+
+| binpazer file header          |
++-------------------------------+
+| Block: Block Type Table       |  names the two image block types
++-------------------------------+
+| Block: Image Tile             |  one per stored tile
+| Block: Image Tile             |
+| ...                           |
++-------------------------------+
+| Block: Image Directory        |  exactly one
++-------------------------------+
+| Block: Block Index            |  recommended
++-------------------------------+
+| binpazer footer               |  recommended
++-------------------------------+
+```
+
+The Image Directory holds absolute file offsets of the tile blocks. A writer that streams therefore writes the tiles first and the directory after them. A reader finds the directory through the Block Index, or it walks the blocks.
+
+A file can hold other block types too. A reader of this format ignores an unknown block by the rules of binpazer.
+
+The recommended file name extension is `.imgpazer`.
+
+## Block types
+
+GUIDs of this format live in the namespace `696d6770-617a-6572-0000-*`. The leading bytes spell `imgpazer` in a hex dump. Other programs MUST NOT mint GUIDs in this namespace.
+
+| GUID | Name in the Block Type Table | Block |
+|---|---|---|
+| `696d6770-617a-6572-0000-000000000001` | `ImageDirectory` | [Image Directory](#image-directory) |
+| `696d6770-617a-6572-0000-000000000002` | `ImageTile` | [Image Tile](#image-tile) |
+
+The Block Type Table MUST list both GUIDs. The `type_id` of each is the choice of the writer.
+
+| Rule | Image Directory | Image Tile |
+|---|---|---|
+| count per file | exactly one | zero or more |
+| nesting | top level, not in a Group | top level, not in a Group |
+| `critical` | set | set |
+| `safe_to_copy` | clear | clear |
+| `compressed` | clear | optional |
+| `has_crc` | optional | optional |
+| `large_mode` | clear | clear |
+
+Both blocks stay in small mode. A tile that needs more than the small mode limit is too large: the writer selects a smaller tile size.
+
+An imgpazer file is not an appendable file.
+
+## Image Directory
+
+The directory describes the canvas, every layer, every channel, every tile and every attribute. It is one flat payload of fixed-size records that refer to each other by directory offset.
+
+Rules for every directory offset:
+
+- It is a multiple of 4. An offset of a tile table, or of a value with a 64-bit type, is a multiple of 8.
+- The region that it names lies inside the payload.
+- When the count of a record array is 0, the reader ignores the offset. A writer sets it to 0.
+
+### Header
+
+| Offset | Size | Field | Type | Notes |
+|---|---|---|---|---|
+| 0 | 2 | `version_major` | u16 | `1`. A reader refuses a larger value. |
+| 2 | 2 | `version_minor` | u16 | `0`. A reader accepts a larger value. |
+| 4 | 4 | `flags` | u32 | reserved, must be 0 |
+| 8 | 4 | `width` | u32 | canvas width in pixels |
+| 12 | 4 | `height` | u32 | canvas height in pixels |
+| 16 | 4 | `layer_count` | u32 | number of Layer records |
+| 20 | 4 | `layers_offset` | u32 | directory offset of the first Layer record |
+| 24 | 4 | `attribute_count` | u32 | number of file Attribute records |
+| 28 | 4 | `attributes_offset` | u32 | directory offset of the first file Attribute record |
+| 32 | 2 | `layer_record_size` | u16 | `56` |
+| 34 | 2 | `channel_record_size` | u16 | `24` |
+| 36 | 2 | `attribute_record_size` | u16 | `16` |
+| 38 | 2 | `reserved` | u16 | must be 0 |
+
+The header is 40 bytes.
+
+The three record sizes are the stride of each record array. A later minor version can add fields at the end of a record and raise its size. A reader steps by the stored size and ignores the bytes it does not know. A stored size below the value in this table is an error. Each size is a multiple of 8.
+
+A canvas dimension can be 0.
+
+### Name
+
+A name is a binpazer `string`: a `u32` byte length, the UTF-8 bytes, and a `0x00` terminator. A record holds the directory offset of that string. A name offset of 0 means the empty name.
+
+### Layer record
+
+| Offset | Size | Field | Type | Notes |
+|---|---|---|---|---|
+| 0 | 4 | `name_offset` | u32 | [name](#name) of the layer |
+| 4 | 4 | `flags` | u32 | see below |
+| 8 | 4 | `x` | i32 | canvas x of the left column of the layer |
+| 12 | 4 | `y` | i32 | canvas y of the top row of the layer |
+| 16 | 4 | `width` | u32 | layer width in pixels |
+| 20 | 4 | `height` | u32 | layer height in pixels |
+| 24 | 4 | `tile_width` | u32 | at least 1 |
+| 28 | 4 | `tile_height` | u32 | at least 1 |
+| 32 | 4 | `channel_count` | u32 | from 1 to 65535 |
+| 36 | 4 | `channels_offset` | u32 | directory offset of the first Channel record |
+| 40 | 4 | `tiles_offset` | u32 | directory offset of the [tile table](#tile-table) |
+| 44 | 4 | `attribute_count` | u32 | number of layer Attribute records |
+| 48 | 4 | `attributes_offset` | u32 | directory offset of the first layer Attribute record |
+| 52 | 4 | `reserved` | u32 | must be 0 |
+
+| Flag bit | Name | Meaning |
+|---|---|---|
+| 0 | `planar` | The tile data is [planar](#planar-packing). Clear means [interleaved](#interleaved-packing). |
+| 1.. | reserved | must be 0; a reader ignores unknown bits |
+
+The rectangle of a layer is free. It can lie inside the canvas, cross its edge, or lie outside it. A layer dimension can be 0, and such a layer has no tile.
+
+Layer names are unique in a file. A `.` in a name is a plain character. Writers use it by convention to group layers, for example `light.diffuse`.
+
+A layer that is not tiled sets `tile_width` to `width` and `tile_height` to `height`. Its whole rectangle is then one tile.
+
+### Channel record
+
+| Offset | Size | Field | Type | Notes |
+|---|---|---|---|---|
+| 0 | 4 | `name_offset` | u32 | [name](#name) of the channel |
+| 4 | 2 | `type` | u16 | [sample type](#sample-types) |
+| 6 | 2 | `bits` | u16 | width of one sample in bits, from 1 to 64 |
+| 8 | 4 | `flags` | u32 | see below |
+| 12 | 4 | `reserved` | u32 | must be 0 |
+| 16 | 8 | `fill` | u64 | raw sample of this channel in an absent tile |
+
+| Flag bit | Name | Meaning |
+|---|---|---|
+| 0 | `srgb` | The sample is encoded with the sRGB transfer function. It applies to `unorm` only. |
+| 1.. | reserved | must be 0; a reader ignores unknown bits |
+
+The bits of `fill` above the width of the channel are 0.
+
+The order of the Channel records is the order of the channels in the tile data. Names are unique among the channels of one layer. A `pad` channel is exempt, and its name is usually empty.
+
+### Sample types
+
+| `type` | Name | Legal `bits` | Value of a raw sample `r` of `n` bits |
+|---|---|---|---|
+| 0 | `pad` | 1 to 64 | none: the bits are unused |
+| 1 | `uint` | 1 to 64 | `r` |
+| 2 | `sint` | 1 to 64 | `r` as a two's complement integer of `n` bits |
+| 3 | `unorm` | 1 to 64 | `r / (2^n - 1)` |
+| 4 | `snorm` | 2 to 64 | `max(s / (2^(n-1) - 1), -1)`, with `s` the two's complement integer |
+| 5 | `float` | 16, 32, 64 | IEEE 754 binary16, binary32 or binary64 |
+| 6 | `ufloat` | 10, 11 | unsigned float, see below |
+
+A `ufloat` sample has a 5-bit exponent `e` in its top bits and a mantissa `m` of `k = n - 5` bits below it. It has no sign bit. These are the 10-bit and 11-bit floats of the packed GPU formats.
+
+```
+e == 0           value = (m / 2^k) * 2^-14
+0 < e < 31       value = (1 + m / 2^k) * 2^(e - 15)
+e == 31, m == 0  value = +infinity
+e == 31, m != 0  value = NaN
+```
+
+A writer sets the bits of a `pad` channel to 0, and its `fill` to 0. A reader ignores them. A `pad` channel is how a layer matches a packed format that has unused bits.
+
+A reader that finds a type or a width outside this table refuses the file.
+
+### Attribute record
+
+An attribute is a named value that the format does not interpret. The header owns the file attributes, and each layer owns its own.
+
+| Offset | Size | Field | Type | Notes |
+|---|---|---|---|---|
+| 0 | 4 | `name_offset` | u32 | [name](#name) of the attribute |
+| 4 | 4 | `type` | u32 | value type, see below |
+| 8 | 4 | `value_offset` | u32 | directory offset of the value bytes |
+| 12 | 4 | `value_length` | u32 | size of the value in bytes |
+
+| `type` | Name | Value |
+|---|---|---|
+| 0 | `bytes` | opaque bytes |
+| 1 | `string` | UTF-8 text, no terminator |
+| 2 | `u64` | array of `u64` |
+| 3 | `i64` | array of `i64` |
+| 4 | `f64` | array of IEEE 754 binary64 |
+
+A value of a 64-bit type has a length that is a multiple of 8. Its count is the length divided by 8, so a single number is an array of one.
+
+Attribute names are unique within their owner. A reader keeps an attribute whose type it does not know as opaque bytes.
+
+### Tile table
+
+The tile grid of a layer starts at the top left pixel of the layer.
+
+```
+tiles_x = ceil(width  / tile_width)
+tiles_y = ceil(height / tile_height)
+```
+
+The tile table is an array of `tiles_x * tiles_y` entries of type `u64`. The entry of tile `(tx, ty)` is at index `ty * tiles_x + tx`.
+
+| Entry | Meaning |
+|---|---|
+| 0 | The tile is absent. Each sample in it is the `fill` of its channel. |
+| other | The absolute file offset of the 8-byte header of an [Image Tile](#image-tile) block. It is a multiple of 8. |
+
+More than one entry can name the same block, in one layer or across layers. Each entry that names a block needs the data size that the block holds.
+
+## Image Tile
+
+The logical payload of an Image Tile block is the tile data and nothing else. When the block is `compressed`, the logical payload is what the Compression Envelope decodes to.
+
+A tile at an edge of the layer is clipped to the layer. Tile `(tx, ty)` covers these layer pixels:
+
+```
+x0 = tx * tile_width      x1 = min(x0 + tile_width,  width)
+y0 = ty * tile_height     y1 = min(y0 + tile_height, height)
+w  = x1 - x0              h  = y1 - y0
+```
+
+### Bit order
+
+The tile data is a string of bits. Bit `k` of the data is bit `k mod 8` of byte `floor(k / 8)`, and bit 0 of a byte is its least significant bit.
+
+A sample of `n` bits at bit position `p` holds bit `i` of its raw value at data bit `p + i`. A sample that starts on a byte boundary with a width of 8, 16, 32 or 64 bits is therefore a plain little-endian integer.
+
+Each row of pixels starts on a byte boundary. The bits between the end of a row and the next byte boundary are padding. A writer sets padding to 0 and a reader ignores it.
+
+### Interleaved packing
+
+Each pixel is the samples of all channels, one after the other, in channel order. The rows follow each other from the top.
+
+```
+bits_per_pixel = sum of bits over all channels
+row_bytes      = ceil(w * bits_per_pixel / 8)
+data_size      = h * row_bytes
+channel_shift  = sum of bits over the channels before this one
+
+position of the sample of pixel (px, py) in the tile, in bits:
+    8 * py * row_bytes + px * bits_per_pixel + channel_shift
+```
+
+The first channel sits in the lowest bits of the pixel. A layer with the channels `B`, `G`, `R` of 5, 6 and 5 bits is the 16-bit packed format with red in the top bits.
+
+### Planar packing
+
+Each channel has its own plane. The planes follow each other in channel order. A plane holds the rows of one channel from the top.
+
+```
+row_bytes(c)   = ceil(w * bits(c) / 8)
+plane_size(c)  = h * row_bytes(c)
+plane_start(c) = sum of plane_size over the channels before c
+data_size      = sum of plane_size over all channels
+
+position of the sample of pixel (px, py) in the tile, in bits:
+    8 * (plane_start(c) + py * row_bytes(c)) + px * bits(c)
+```
+
+A `pad` channel has a plane like every other channel.
+
+### Size
+
+The logical payload length of a tile block equals `data_size` for every tile table entry that names it. `data_size` is less than `2^32`.
+
+## Reader algorithm
+
+1. Open the file as a binpazer file. Stop if the Block Type Table does not list the Image Directory GUID.
+2. Find the Image Directory block. Use the Block Index when the file has one. Walk the top-level blocks when it does not.
+3. Check `version_major`, then the three record sizes.
+4. Read the Layer records, the Channel records, the Attribute records and the names. Check each offset and each count against the payload length before any allocation.
+5. To read a tile, take its entry from the tile table. An entry of 0 gives the fill. For any other entry, read the block at that offset, check that its type is Image Tile, decode the envelope when the block is `compressed`, and check the length against `data_size`.
+6. Find each sample with the formula of the packing of the layer.
+
+A reader MUST ignore reserved fields and unknown flag bits.
+
+## Writer rules
+
+- List both image GUIDs in the Block Type Table.
+- Write each tile as one Image Tile block and record the offset of its header.
+- Write one Image Directory block. Set `critical` on it.
+- Write the Block Index and the footer, so a reader finds the directory with one seek.
+- Set padding bits, `pad` channels and reserved fields to 0.
+- Leave the directory uncompressed. A program can then map it and a shader can read it.
+- Leave a tile uncompressed when a GPU must read it or write it.
+
+### Canonical layout
+
+The format lets a writer place the tiles and the parts of the directory in any order. The implementations in this repository all use the layout below, so they write byte-identical files for the same input.
+
+File:
+
+1. The Block Type Table lists `ImageDirectory` with `type_id` 1, then `ImageTile` with `type_id` 2.
+2. The tile blocks follow in the order in which the caller gives the tiles.
+3. The Image Directory block follows the last tile.
+4. The Block Index lists every block. The footer ends the file.
+
+Directory payload:
+
+1. the header
+2. the Layer records, in layer order
+3. the file Attribute records
+4. for each layer: its Channel records, then its Attribute records
+5. for each layer: its tile table, after padding to a multiple of 8
+6. the names and the values, in this order: the name then the value of each file attribute, then for each layer its name, the names of its channels, and the name then the value of each of its attributes
+
+Each name and each value starts on a multiple of 4. A value of a 64-bit type starts on a multiple of 8. An empty name takes no bytes and has the offset 0. An empty value has the offset 0. All padding is `0x00`.
+
+## Validation
+
+- The file is a valid binpazer file, and it is not appendable.
+- The Block Type Table lists both image GUIDs.
+- Exactly one Image Directory block exists. It is at the top level, and it is not `compressed` and not in `large_mode`.
+- `version_major` is `1`. Each record size is at least the size in this document and is a multiple of 8.
+- Each directory offset obeys the rules of [Image Directory](#image-directory).
+- Each name is a whole binpazer `string` inside the payload, and it is valid UTF-8.
+- Layer names are unique. Channel names are unique in their layer, apart from `pad` channels. Attribute names are unique in their owner.
+- `tile_width` and `tile_height` are at least 1. `channel_count` is from 1 to 65535.
+- Each channel has a type and a width from [Sample types](#sample-types). Its `fill` has no bit above its width. The `fill` of a `pad` channel is 0.
+- A value of a 64-bit attribute type has a length that is a multiple of 8.
+- Each tile table entry is 0, or it is the offset of a top-level Image Tile block that is not in `large_mode`.
+- The logical payload length of each tile block equals the `data_size` of every entry that names it.
+- Reserved fields and reserved flag bits are 0.
+- Padding bits and the bits of `pad` channels are 0.
+
+## GPU access
+
+A shader reads a file through an array of 32-bit words. Word `i` holds file bytes `4i` to `4i + 3` in little-endian order, so data bit `k` of a tile is bit `k mod 32` of word `floor(k / 32)` counted from the first word of the tile.
+
+The format keeps this path free of byte work:
+
+- A block payload starts on a multiple of 8, so the directory and each tile start on a word boundary.
+- Each directory field is a whole number of 16-bit or 32-bit units at an aligned offset.
+- Record arrays have a fixed stride. No name has to be read to find a sample.
+
+A shader cannot run a compression codec and cannot check a CRC. A file for the GPU therefore stores its tiles uncompressed. A shader that writes tile data leaves `has_crc` clear on those tile blocks.
+
+A host that wants a shader to write a file first writes the file with every tile present and zero. The shader then replaces the words of each tile payload. The bytes after the payload up to the next multiple of 8 are block padding and stay 0.
+
+## Example
+
+A file with a canvas of 4 by 2 pixels and one layer `mask`. The layer has one channel `m` of type `uint` and a width of 1 bit, it is not tiled, and its pixels are:
+
+```
+row 0:  1 0 1 1
+row 1:  0 1 0 0
+```
+
+Tile data, 2 bytes, one row per byte:
+
+```
+0D 02
+```
+
+Row 0 packs to `0b1101` because pixel 0 is bit 0. The writer is `imgpazer` with the writer GUID `696d6770-617a-6572-0000-000000000000`, and no block has a CRC.
+
+| Offset | Size | Region | Detail |
+|---|---|---|---|
+| 0 | 72 | binpazer file header | `writer_name` = `imgpazer`, `first_block_offset` = 72 |
+| 72 | 136 | Block Type Table block | three entries: the table itself, `ImageDirectory` = 1, `ImageTile` = 2 |
+| 208 | 8 | tile block header | `type_id` = 2, `flags` = `critical`, `length` = 2 |
+| 216 | 2 | tile data | `0D 02` |
+| 218 | 6 | padding | zero, to offset 224 |
+| 224 | 8 | directory block header | `type_id` = 1, `flags` = `critical`, `length` = 149 |
+| 232 | 40 | directory header | 4 by 2 canvas, one layer at directory offset 40 |
+| 272 | 56 | Layer record | name at 128, one channel at 96, tile table at 120 |
+| 328 | 24 | Channel record | name at 140, `uint`, 1 bit |
+| 352 | 8 | tile table | one entry: `208` |
+| 360 | 9 | name `mask` | `04 00 00 00` + `mask` + `00` |
+| 369 | 3 | padding | zero, to directory offset 140 |
+| 372 | 6 | name `m` | `01 00 00 00` + `m` + `00` |
+| 378 | 3 | padding | zero, to offset 384 |
+| 384 | 40 | Block Index block | three entries |
+| 424 | 16 | footer | `index_block_offset` = 384, then `rezapnib` |
+| 440 | -- | end | `= file_length` |
