@@ -19,7 +19,7 @@ Codec output depends on the encoder. The codec fixtures are decoded and never co
 ## Build and test
 
 ```sh
-make -C cpp test        # test_core links binpazer.c alone, test_codec adds the codec libraries
+make -C cpp test        # test_core links binpazer.c alone, test_codec adds the codec libraries. It also runs a small bench.
 make -C cpp test-san    # both suites under ASan and UBSan
 make -C gpu test        # GLSL on llvmpipe in both GL dialects, then glslangValidator for Vulkan GLSL
 cd go && go-toolchain   # never a bare `go` command, never piped

@@ -13,9 +13,10 @@ HEADERS  := refimg.hpp fixture.hpp check.hpp content.hpp gbuffer.hpp
 CODEC_LIBS ?= -lz -lzstd -llz4
 
 .PHONY: test test-san fixtures bench clean
-test: test_core test_codec
+test: test_core test_codec bench_predict
 	./test_core $(TESTDATA)
 	./test_codec $(TESTDATA)
+	./bench_predict 64 > /dev/null
 
 test-san: test_core_san test_codec_san
 	./test_core_san $(TESTDATA)

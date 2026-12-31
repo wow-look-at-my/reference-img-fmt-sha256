@@ -77,7 +77,7 @@ The smaller codings cost speed. The automatic choice makes each candidate of eac
 
 A program can spread them over several threads.
 
-By code in this repository: `cpp/gbuffer.hpp` renders the G-buffer and `cpp/content.hpp` makes the noisy content, both data sets are made. Neither is a capture from a real renderer. `make -C cpp bench` prints the tables. Speeds depend on the machine: read them as a ratio.
+The data is synthetic. `cpp/gbuffer.hpp` renders the G-buffer and `cpp/content.hpp` makes the noisy content. Neither is a capture from a real renderer. `make -C cpp bench` prints the tables. Speeds depend on the machine: read them as a ratio.
 
 ## Implementations
 
