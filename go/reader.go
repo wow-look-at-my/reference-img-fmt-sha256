@@ -207,6 +207,25 @@ func (r *Reader) ReadTile(layer int, tx, ty uint32) ([]byte, error) {
 	l := &r.image.Layers[layer]
 	g := tileGrid(l, tx, ty)
 	filter := r.TileFilter(layer, tx, ty)
+	if filter == FilterRans {
+		most := max(g.Size(), RansWorkBytes(l, g.Width(), g.Height()))
+		if most > r.maxAlloc {
+			return nil, fmt.Errorf("%w: the tile needs %d bytes", ErrLimit, most)
+		}
+		at := r.TileOffset(layer, tx, ty)
+		if at == 0 {
+			return FillData(l, g), nil
+		}
+		data, err := r.readBlockVar(at)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, g.Size())
+		if !RansDecode(l, g, data, out) {
+			return nil, malformed("a tile has invalid rans data")
+		}
+		return out, nil
+	}
 	stored := StoredSize(l, g, filter)
 	most := max(g.Size(), stored)
 	if filter == FilterPredict {
@@ -285,4 +304,29 @@ func (r *Reader) readBlock(at, size uint64) ([]byte, error) {
 		return payload, nil
 	}
 	return decodeEnvelope(payload, size)
+}
+
+// readBlockVar returns the logical payload of a variable-length tile block (filter 2).
+func (r *Reader) readBlockVar(at uint64) ([]byte, error) {
+	b, err := r.blockAt("tile block", at)
+	if err != nil {
+		return nil, err
+	}
+	if !b.Known || b.GUID != TileGUID {
+		return nil, malformed("a tile table entry does not name an Image Tile block")
+	}
+	if b.Flags&binpazer.FlagLargeMode != 0 {
+		return nil, malformed("a tile block is in large mode")
+	}
+	if b.PayloadLen > r.maxAlloc {
+		return nil, fmt.Errorf("%w: a tile block has %d bytes", ErrLimit, b.PayloadLen)
+	}
+	payload, err := r.r.ReadPayload(b)
+	if err != nil {
+		return nil, r.containerError("tile block", err)
+	}
+	if b.Flags&binpazer.FlagCompressed == 0 {
+		return payload, nil
+	}
+	return decodeEnvelopeVar(payload, r.maxAlloc)
 }

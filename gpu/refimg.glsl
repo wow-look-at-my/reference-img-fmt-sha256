@@ -302,7 +302,7 @@ RefimgTile refimg_tile(RefimgLayer L, uvec2 t) {
 	if (at == 0u) return T;
 	uint used = at & 7u;
 	at &= ~7u;
-	if (used > 1u || at == 0u) {
+	if (used > 2u || at == 0u) {
 		T.status = REFIMG_ERR_FORMAT;
 		return T;
 	}

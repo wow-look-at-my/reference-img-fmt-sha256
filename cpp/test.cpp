@@ -797,8 +797,9 @@ void test_reader_errors() {
 	};
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 12); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 1); })) == Status::Format);
-	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 2); })) == Status::Format);
+	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 3); })) == Status::Format);
 	CHECK(tile_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 1); })) == Status::Format);
+	CHECK(tile_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, detail::get_u64(d.data() + tiles_at) | 2); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, 1 << 20); })) == Status::Format);
 	CHECK(open_status(patched([&](auto &d) { detail::put_u64(d, tiles_at, uint64_t(1) << 60); })) == Status::Format);
 	// The entry names the directory block and not a tile block.
@@ -1175,6 +1176,239 @@ void test_damage() {
 	}
 }
 
+void test_rans() {
+	// 1. Round-trip every sample type and widths 1..64, planar & interleaved, edge sizes & multi-block tiles.
+	Rng rng{42};
+	for (int round = 0; round < 120; ++round) {
+		Layer l = random_layer(rng, false);
+		l.filter = Filter::Rans;
+		// Mix tiny, odd, exact-16, and multi-block sizes.
+		if (round % 5 == 0) {
+			l.width = 1;
+			l.height = 1;
+		} else if (round % 5 == 1) {
+			l.width = 17;
+			l.height = 13;
+		} else if (round % 5 == 2) {
+			l.width = 35;
+			l.height = 33;
+		}
+		l.tile_width = l.width;
+		l.tile_height = l.height;
+		Grid                 g(l, l.width, l.height);
+		std::vector<uint8_t> data(size_t(g.size()), 0);
+		int                  mode = round % 5;
+		for (uint32_t y = 0; y < l.height; ++y) {
+			for (uint32_t x = 0; x < l.width; ++x) {
+				uint64_t base = uint64_t(x) * 3 + uint64_t(y) * 5;
+				for (size_t c = 0; c < l.channels.size(); ++c) {
+					const Channel &ch = l.channels[c];
+					if (ch.type == SampleType::Pad) continue;
+					uint64_t v = 0;
+					if (mode == 0) v = 0;                                       // all-uncoded blocks
+					else if (mode == 1) v = 0x5555555555555555ull;              // constant non-zero
+					else if (mode == 2) v = base + uint64_t(c) * 2;             // smooth + cross-channel correlated
+					else if (mode == 3) v = (x > l.width / 2 ? base * 7 : 12);  // mixed coded / uncoded blocks
+					else v = rng.next();                                        // full random noise
+					g.set(data.data(), c, x, y, v & bit_mask(ch.bits));
+				}
+			}
+		}
+		std::vector<uint8_t> enc = rans_encode(l, g, data.data());
+		std::vector<uint8_t> back(data.size(), 0);
+		CHECK(rans_decode(l, g, enc.data(), enc.size(), back.data()));
+		CHECK(back == data);
+
+		// Truncation, bad flags, trailing byte must fail cleanly.
+		if (!enc.empty()) {
+			std::vector<uint8_t> out(data.size(), 0);
+			CHECK(!rans_decode(l, g, enc.data(), enc.size() - 1, out.data()));
+			std::vector<uint8_t> bad = enc;
+			bad[0] = 1;
+			CHECK(!rans_decode(l, g, bad.data(), bad.size(), out.data()));
+			bad = enc;
+			bad.push_back(0);
+			CHECK(!rans_decode(l, g, bad.data(), bad.size(), out.data()));
+		}
+	}
+
+	// 2. Explicit coverage of all GPU/scientific channel types (1b, 5/6/5, 10b unorm/ufloat, 11b ufloat, 16f, s16, f32, f64)
+	//    via Writer/Reader with NO external codec (codec == 0), verifying version_minor == 1 and compression ratio.
+	{
+		Image img;
+		img.width = 48;
+		img.height = 40;
+
+		Layer rgba;
+		rgba.name = "hdr";
+		rgba.width = 48;
+		rgba.height = 40;
+		rgba.tile_width = 32;
+		rgba.tile_height = 32;
+		rgba.filter = Filter::Rans;
+		rgba.channels = {
+			{"R", SampleType::Float, 16, false, 0},
+			{"G", SampleType::Float, 16, false, 0},
+			{"B", SampleType::Float, 16, false, 0},
+			{"A", SampleType::Float, 16, false, from_double({"", SampleType::Float, 16, false, 0}, 1.0)},
+		};
+
+		Layer mixed;
+		mixed.name = "mixed";
+		mixed.width = 48;
+		mixed.height = 40;
+		mixed.planar = true;
+		mixed.filter = Filter::Rans;
+		mixed.channels = {
+			{"mask", SampleType::UInt, 1, false, 0},
+			{"p", SampleType::Pad, 7, false, 0},
+			{"u10", SampleType::UNorm, 10, false, 0},
+			{"uf10", SampleType::UFloat, 10, false, 0},
+			{"uf11", SampleType::UFloat, 11, false, 0},
+			{"s16", SampleType::SInt, 16, false, 0},
+			{"depth", SampleType::Float, 32, false, 0},
+			{"d64", SampleType::Float, 64, false, 0},
+			{"u48", SampleType::UInt, 48, false, 0},
+		};
+
+		Layer pad_only;
+		pad_only.name = "pads";
+		pad_only.width = 12;
+		pad_only.height = 9;
+		pad_only.filter = Filter::Rans;
+		pad_only.channels = {{"", SampleType::Pad, 8, false, 0}};
+
+		// Compatible layer (planar vs interleaved, same non-pad channels) for share_tile.
+		Layer rgba_planar = rgba;
+		rgba_planar.name = "hdr_planar";
+		rgba_planar.planar = true;
+
+		// Incompatible layer (different bit width) for share_tile rejection.
+		Layer wrong = rgba;
+		wrong.name = "wrong";
+		wrong.channels[0].bits = 32;
+
+		img.layers = {rgba, mixed, pad_only, rgba_planar, wrong};
+
+		Grid                 g0(rgba, rgba.width, rgba.height);
+		std::vector<uint8_t> d0(size_t(g0.size()), 0);
+		for (uint32_t y = 0; y < rgba.height; ++y) {
+			for (uint32_t x = 0; x < rgba.width; ++x) {
+				double base = 0.05 + 0.01 * double(x) + 0.008 * double(y);
+				g0.set(d0.data(), 0, x, y, from_double(rgba.channels[0], base));
+				g0.set(d0.data(), 1, x, y, from_double(rgba.channels[1], base * 1.05 + 0.01));
+				g0.set(d0.data(), 2, x, y, from_double(rgba.channels[2], base * 0.95 + 0.02));
+				g0.set(d0.data(), 3, x, y, from_double(rgba.channels[3], 1.0));
+			}
+		}
+
+		Grid                 g1(mixed, mixed.width, mixed.height);
+		std::vector<uint8_t> d1(size_t(g1.size()), 0);
+		for (uint32_t y = 0; y < mixed.height; ++y) {
+			for (uint32_t x = 0; x < mixed.width; ++x) {
+				g1.set(d1.data(), 0, x, y, ((x / 4 + y / 4) & 1));
+				g1.set(d1.data(), 2, x, y, (x * 13 + y * 7) & 1023u);
+				g1.set(d1.data(), 3, x, y, from_double(mixed.channels[3], 0.1 * double(x + 1)));
+				g1.set(d1.data(), 4, x, y, from_double(mixed.channels[4], 0.2 * double(y + 1)));
+				g1.set(d1.data(), 5, x, y, uint64_t(int64_t(int(x) * 40 - int(y) * 30 - 500)) & 0xFFFFu);
+				g1.set(d1.data(), 6, x, y, from_double(mixed.channels[6], 0.01 * double(x) + 0.005 * double(y) - 1.5));
+				g1.set(d1.data(), 7, x, y, from_double(mixed.channels[7], double(x) * 0.125 - double(y) * 0.25));
+				g1.set(d1.data(), 8, x, y, (uint64_t(x) << 20) + uint64_t(y) * 1000u);
+			}
+		}
+
+		Grid                 g2(pad_only, pad_only.width, pad_only.height);
+		std::vector<uint8_t> d2(size_t(g2.size()), 0);
+
+		MemoryFile f;
+		Writer     w(f.writer(), img, {}, f.seeker());
+		CHECK(w.write_layer(0, d0.data(), d0.size()) == Status::Ok);
+		CHECK(w.write_layer(1, d1.data(), d1.size()) == Status::Ok);
+		CHECK(w.write_layer(2, d2.data(), d2.size()) == Status::Ok);
+		// Share every tile of rgba into rgba_planar (planar vs interleaved with same non-pad channels).
+		for (uint32_t ty = 0; ty < tiles_y(w.image().layers[0]); ++ty)
+			for (uint32_t tx = 0; tx < tiles_x(w.image().layers[0]); ++tx)
+				CHECK(w.share_tile(3, tx, ty, 0, tx, ty) == Status::Ok);
+		// Reject incompatible share_tile (different channel width or different tile size).
+		CHECK(w.share_tile(4, 0, 0, 0, 0, 0) == Status::Invalid);
+		CHECK(w.share_tile(3, 1, 0, 0, 0, 0) == Status::Invalid);
+		CHECK(w.finish() == Status::Ok);
+
+		Reader r(f.bytes.data(), f.bytes.size());
+		CHECK(r.ok());
+		// Directory version_minor must be 1 because Filter::Rans tiles were written.
+		CHECK_EQ(detail::get_u16(f.bytes.data() + size_t(r.directory_offset()) + 2), kVersionMinorRans);
+		CHECK(r.tile_filter(0, 0, 0) == Filter::Rans);
+		CHECK(r.tile_filter(1, 0, 0) == Filter::Rans);
+		CHECK(r.tile_filter(2, 0, 0) == Filter::Rans);
+		CHECK(r.tile_filter(3, 0, 0) == Filter::Rans);
+
+		std::vector<uint8_t> out0, out1, out2, out3;
+		CHECK(r.read_layer(0, out0) == Status::Ok && out0 == d0);
+		CHECK(r.read_layer(1, out1) == Status::Ok && out1 == d1);
+		CHECK(r.read_layer(2, out2) == Status::Ok && out2 == d2);
+		CHECK(r.read_layer(3, out3) == Status::Ok);
+		// Verify planar shared layer decoded the exact same samples as interleaved layer 0.
+		Grid g3(rgba_planar, rgba_planar.width, rgba_planar.height);
+		for (uint32_t y = 0; y < rgba.height; ++y)
+			for (uint32_t x = 0; x < rgba.width; ++x)
+				for (size_t c = 0; c < 4; ++c) CHECK_EQ(g3.get(out3.data(), c, x, y), g0.get(d0.data(), c, x, y));
+
+		// Smooth HDR+G-buffer data must compress well without any external codec!
+		CHECK(f.bytes.size() < (d0.size() + d1.size()) / 2);
+
+		// max_alloc rejects a rans tile whose working memory exceeds the limit, leaving reader usable.
+		ReaderOptions lim;
+		lim.max_alloc = 100 * 1024; // smaller than mixed's 9-plane table working memory (9 * 64 KiB)
+		Reader               rl(f.bytes.data(), f.bytes.size(), lim);
+		std::vector<uint8_t> tmp;
+		CHECK(rl.ok());
+		CHECK(rl.read_tile(1, 0, 0, tmp) == Status::Limit);
+		CHECK(rl.read_tile(2, 0, 0, tmp) == Status::Ok);
+	}
+
+	// 3. Fuzz damaged Filter::Rans payloads (no CRC) so every corrupt input fails safely without OOB reads.
+	{
+		Image img;
+		Layer l;
+		l.name = "fuzz";
+		l.width = 20;
+		l.height = 18;
+		l.filter = Filter::Rans;
+		l.channels = {{"R", SampleType::Float, 16, false, 0}, {"G", SampleType::Float, 16, false, 0}};
+		img.layers = {l};
+		Grid                 g(l, l.width, l.height);
+		std::vector<uint8_t> data(size_t(g.size()), 0);
+		for (uint32_t y = 0; y < l.height; ++y)
+			for (uint32_t x = 0; x < l.width; ++x) {
+				g.set(data.data(), 0, x, y, from_double(l.channels[0], 0.1 * double(x) + 0.05 * double(y)));
+				g.set(data.data(), 1, x, y, from_double(l.channels[1], 0.1 * double(x) + 0.07 * double(y)));
+			}
+		MemoryFile    f;
+		WriterOptions opt;
+		opt.crc = false;
+		Writer w(f.writer(), img, opt, f.seeker());
+		CHECK(w.write_layer(0, data.data(), data.size()) == Status::Ok);
+		CHECK(w.finish() == Status::Ok);
+		std::vector<uint8_t> enc = rans_encode(l, g, data.data());
+		std::vector<uint8_t> out(data.size(), 0);
+		for (size_t i = 0; i < enc.size(); ++i) {
+			std::vector<uint8_t> bad = enc;
+			bad[i] ^= 0x55;
+			(void)rans_decode(l, g, bad.data(), bad.size(), out.data());
+		}
+		// Corrupt payload inside file and ensure reader rejects or recovers cleanly.
+		Reader               probe(f.bytes.data(), f.bytes.size());
+		uint64_t             off = probe.tile_offset(0, 0, 0);
+		std::vector<uint8_t> bad_file = f.bytes;
+		bad_file[size_t(off) + 8] = 0x7F; // bad flags byte
+		Reader               rb(bad_file.data(), bad_file.size());
+		std::vector<uint8_t> got;
+		CHECK(rb.read_tile(0, 0, 0, got) == Status::Format);
+		CHECK(rb.ok());
+	}
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1188,6 +1422,7 @@ int main(int argc, char **argv) {
 	test_writer_errors();
 	test_reader_errors();
 	test_predict();
+	test_rans();
 	test_damage();
 	return finish_tests("refimg core");
 }

@@ -100,7 +100,7 @@ The last rule bounds the work of a reader. The sizes of all regions add up to th
 | Offset | Size | Field | Type | Notes |
 |---|---|---|---|---|
 | 0 | 2 | `version_major` | u16 | `1`. A reader refuses a larger value. |
-| 2 | 2 | `version_minor` | u16 | `0`. A reader accepts a larger value. |
+| 2 | 2 | `version_minor` | u16 | `0`, or `1` when a tile uses filter `2`. A reader accepts a larger value. |
 | 4 | 4 | `flags` | u32 | reserved, must be 0 |
 | 8 | 4 | `width` | u32 | canvas width in pixels |
 | 12 | 4 | `height` | u32 | canvas height in pixels |
@@ -235,9 +235,9 @@ The tile table is an array of `tiles_x * tiles_y` entries of type `u64`. The ent
 | Entry | Meaning |
 |---|---|
 | 0 | The tile is absent. Each sample in it is the `fill` of its channel. |
-| other | Bits 3 to 63 are the absolute file offset of the 8-byte header of an [Image Tile](#image-tile) block, with bits 0 to 2 of that offset as 0. A block starts on a multiple of 8, so the offset loses nothing. Bits 0 to 2 are the [filter](#tile-filters) of the tile: `0` none, `1` predict. |
+| other | Bits 3 to 63 are the absolute file offset of the 8-byte header of an [Image Tile](#image-tile) block, with bits 0 to 2 of that offset as 0. A block starts on a multiple of 8, so the offset loses nothing. Bits 0 to 2 are the [filter](#tile-filters) of the tile: `0` none, `1` predict, `2` rans. |
 
-More than one entry can name the same block, in one layer or across layers. Each entry that names a block needs the data size that the block holds, with the filter of that entry.
+More than one entry can name the same block, in one layer or across layers. Each entry that names a block needs the data size that the block holds, with the filter of that entry. For filter `2`, every entry that names the block needs the same tile width, tile height and non-`pad` channel sequence.
 
 ```
 offset = entry with bits 0 to 2 cleared
@@ -381,9 +381,38 @@ A reader inverts the four steps for each pixel, row after row. A reader refuses 
 
 Each row of each section selects its own predictor, so the filter follows the content as it changes down the tile. Every selection decodes to the same samples, so the choice is the business of the writer.
 
+### Rans filter
+
+Filter `2` is a self-contained lossless tile coder shared with `reference-video-fmt`. It applies spatial prediction, optional cross-channel residual prediction, and 32-state rANS entropy coding, so a tile compresses without an external binpazer codec. It remains orthogonal to the Compression Envelope when a writer also sets a codec.
+
+An empty tile (`w == 0`, `h == 0`, or only `pad` channels) encodes to `0` bytes. Otherwise, non-`pad` channels expand in channel order into `P` internal planes of width `n` in `1..32`:
+
+- A channel with `bits <= 32` forms one plane of width `n = bits` holding `order(raw)`. Its reference plane `ref` is the nearest earlier single-plane channel with the same `(type, bits)`, or none.
+- A channel with `bits > 32` forms two planes from `order(raw)`: first a low plane of `32` bits, then a high plane of `bits - 32` bits. Neither plane has a `ref`.
+
+Each plane uses MED (`gradient`) prediction on its `n`-bit unsigned ordered keys inside the tile (top-left predicts `0`, top row predicts `a`, left column predicts `b`). The residual `res` is `(key - pred) mod 2^n` sign-extended to `n` bits.
+
+Pixels are grouped into `16 x 16` blocks in row-major order, clipped to `(w, h)`. For each block and each internal plane `p`, a binary range coder (`head`) codes `coded` (0 when every residual in the block is 0), and when `coded == 1` and `ref` is coded in the same block, `cross` (1 when the coded value is `(res - res_ref) mod 2^n` sign-extended to `n` bits). Uncoded blocks contribute zero coded values.
+
+For each coded block row `dy`, plane `p` (when coded), and column `k` in `[0, bw)`, the coded value `val` is mapped by `zigzag` to an unsigned `n`-bit integer `u`, split into a token (`0..15` direct, then exponent + sub-bit pairs up to `max_tokens(n) = token_of(2^n - 1) + 1`) and LSB-first raw bits (`raw`). The token context `0..7` comes from the row of coded values directly above (`(abs(ul) + abs(ur) + 1) / 2 + abs(u)`, with values outside the tile as `0` and the rightmost column repeating `u`). Tokens are coded with 11-bit (`2048`) normalized tables into 32 interleaved rANS states (`state = 16 * (p mod 2) + (k mod 16)`).
+
+```
+rans payload (non-empty tile):
+    u8   flags                       must be 0
+    for p in 0..P-1, ctx in 0..7:
+        u8   count                   0..max_tokens(plane[p].bits)
+        u16  freq[count]             sum == 2048 when count > 0
+    u32  head_size
+    u32  rans_size
+    u32  raw_size
+    u8   head[head_size]
+    u8   rans[rans_size]
+    u8   raw[raw_size]
+```
+
 ### Size
 
-The logical payload length of a tile block is fixed by the layer, the size of the tile and the filter of the tile. It equals `data_size` when the tile has no filter, and `filtered_size` when the tile has the predict filter. This holds for every tile table entry that names the block. `data_size` and `filtered_size` are less than `2^32`.
+For filter `0` (`data_size`) and filter `1` (`filtered_size`), the logical payload length of a tile block is fixed by the layer, the tile size and the filter, and is less than `2^32`. For filter `2`, the logical payload length is variable, self-delimited by its header and stream sizes, and less than `2^32`.
 
 ## Reader algorithm
 
@@ -429,7 +458,7 @@ Directory payload:
 
 Each record array and each tile table starts on a multiple of 8. Each name and each value starts on a multiple of 4, and a value of a 64-bit type on a multiple of 8. An empty array, an empty name and an empty value take no bytes and have the offset 0. All padding is `0x00`. The payload ends at the last byte of the last item.
 
-Tile filter: a layer has a policy. With `none`, no tile has a filter. With `predict`, each tile has the predict filter. With the automatic policy, a writer that has no codec uses no filter. A writer that has a codec encodes each tile both ways and keeps the smaller block, and no filter wins when the two blocks have the same size. With the `stored` codec the block sizes are `data_size` and `filtered_size`.
+Tile filter: a layer has a policy. With `none`, no tile has a filter. With `predict`, each tile has the predict filter. With `rans`, each tile has the rans filter. With the automatic policy, a writer that has no codec uses no filter. A writer that has a codec encodes each tile both ways (`none` and `predict`) and keeps the smaller block, and no filter wins when the two blocks have the same size. With the `stored` codec the block sizes are `data_size` and `filtered_size`.
 
 Predict filter:
 
@@ -439,6 +468,10 @@ Each row takes the predictor with the lowest cost, and the lowest number among e
 bit_length(0) = 0
 bit_length(v) = 1 + floor(log2(v))    for v > 0
 ```
+
+Rans filter:
+
+A block is `coded` when any residual in it is non-zero. When `coded` and `ref` is also coded, `cross` is set when `2 + sum(res_cost(sub_mod(res, res_ref))) < sum(res_cost(res))`, where `res_cost(0) = 1` and `res_cost(r) = 4 + 2 * bit_length(abs(r))`.
 
 ## Validation
 
@@ -456,6 +489,7 @@ bit_length(v) = 1 + floor(log2(v))    for v > 0
 - The filter bits of each tile table entry hold a value from the tile table section.
 - The logical payload length of each tile block equals the [size](#size) that every entry that names it implies.
 - In a tile with the predict filter, each predictor of each section is in the list.
+- In a tile with the rans filter, `flags` is `0`, every frequency table is valid, the section sizes equal the payload length, and no stream overruns or leaves trailing bytes or invalid final rANS states.
 - Reserved fields and reserved flag bits are 0.
 - Padding bits and the bits of `pad` channels are 0.
 
@@ -469,7 +503,7 @@ The format keeps this path free of byte work:
 - Each directory field is a whole number of 16-bit or 32-bit units at an aligned offset.
 - Record arrays have a fixed stride. No name has to be read to find a sample.
 
-A shader cannot run a compression codec and cannot check a CRC, and the predict filter needs each pixel before the next one. A file for the GPU therefore stores its tiles with no filter and no envelope. A shader that writes tile data leaves `has_crc` clear on those tile blocks.
+A shader cannot run a compression codec or tile filter and cannot check a CRC. A file for the GPU therefore stores its tiles with no filter and no envelope. A shader that writes tile data leaves `has_crc` clear on those tile blocks.
 
 A host that wants a shader to write a file first writes the file with every tile present and zero. The shader then replaces the words of each tile payload. The bytes after the payload up to the next multiple of 8 are block padding and stay 0.
 

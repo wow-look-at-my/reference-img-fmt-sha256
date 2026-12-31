@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 
 	binpazer "github.com/wow-look-at-my/bin-file-fmt/go"
 )
@@ -158,6 +159,14 @@ func (w *Writer) WriteTile(layer int, tx, ty uint32, data []byte) error {
 // putTile writes tile data with the filter that the policy of the layer
 // selects, and returns the tile table entry.
 func (w *Writer) putTile(l *Layer, g *Grid, data []byte) (uint64, error) {
+	if l.Filter == FilterRans {
+		encoded := RansEncode(l, g, data)
+		if uint64(len(encoded)) > math.MaxUint32 {
+			return 0, invalid("the encoded tile is too large")
+		}
+		at, err := w.putPayload(encoded)
+		return at | entryRans, err
+	}
 	if l.Filter == FilterNone || (l.Filter == FilterAuto && w.opt.Codec == 0) {
 		return w.putPayload(data)
 	}
@@ -227,7 +236,11 @@ func (w *Writer) ShareTile(layer int, tx, ty uint32, fromLayer int, fromTx, from
 	to, src := &w.image.Layers[layer], &w.image.Layers[fromLayer]
 	a, b := tileGrid(to, tx, ty), tileGrid(src, fromTx, fromTy)
 	filter := entryFilter(*from)
-	if a.Size() != b.Size() || StoredSize(to, a, filter) != StoredSize(src, b, filter) {
+	if filter == FilterRans {
+		if !ransCompatible(to, a.Width(), a.Height(), src, b.Width(), b.Height()) {
+			return invalid("the two tiles are not compatible for rans sharing")
+		}
+	} else if a.Size() != b.Size() || StoredSize(to, a, filter) != StoredSize(src, b, filter) {
 		return invalid("the two tiles have different data sizes")
 	}
 	*entry = *from

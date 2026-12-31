@@ -266,6 +266,21 @@ void test_decode(Gpu &gpu, const std::string &testdata) {
 		gpu.free_buffer(file);
 	}
 
+	// Filter::Rans (filter 2) is also reported as encoded.
+	bytes = fixture::write_sample(0, Filter::Rans);
+	Reader rans(bytes.data(), bytes.size());
+	CHECK(rans.ok());
+	if (rans.ok()) {
+		file = gpu.buffer(to_words(bytes));
+		const Layer &color = rans.image().layers[0];
+		got = decode(gpu, file, rans.directory_offset(), 0, 0, color.width, color.height);
+		size_t bad = 0;
+		for (size_t i = 0; i < size_t(color.width) * color.height; ++i)
+			if (got[16 + 4 * i] != kErrEncoded) ++bad;
+		CHECK_EQ(bad, size_t(0));
+		gpu.free_buffer(file);
+	}
+
 	// A directory of a later major version is refused.
 	bytes = fixture::write_example();
 	bytes[240] = 2;

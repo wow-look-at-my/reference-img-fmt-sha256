@@ -97,7 +97,7 @@ func CheckImage(img *Image) error {
 		if err := checkChannels(l.Channels, who); err != nil {
 			return err
 		}
-		if l.Filter > FilterPredict {
+		if l.Filter > FilterRans {
 			return invalid("%s: the %v is not known", who, l.Filter)
 		}
 		if l.Width != 0 && l.Height != 0 {

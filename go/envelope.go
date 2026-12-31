@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	binpazer "github.com/wow-look-at-my/bin-file-fmt/go"
 )
@@ -59,6 +60,26 @@ func decodeEnvelope(payload []byte, size uint64) ([]byte, error) {
 	if c.UncompressedLen != size {
 		return nil, malformed("a tile decodes to %d bytes and needs %d", c.UncompressedLen, size)
 	}
+	return decodeEnvelopeBody(c, body)
+}
+
+// decodeEnvelopeVar returns the logical payload of a variable-length compressed tile block bounded by maxAlloc.
+func decodeEnvelopeVar(payload []byte, maxAlloc uint64) ([]byte, error) {
+	c, body, err := parseEnvelope(payload)
+	if err != nil {
+		return nil, err
+	}
+	if c.UncompressedLen > math.MaxUint32 {
+		return nil, malformed("a tile decodes to too many bytes")
+	}
+	if c.UncompressedLen > maxAlloc {
+		return nil, fmt.Errorf("%w: a tile decodes to %d bytes", ErrLimit, c.UncompressedLen)
+	}
+	return decodeEnvelopeBody(c, body)
+}
+
+func decodeEnvelopeBody(c binpazer.Compression, body []byte) ([]byte, error) {
+	size := c.UncompressedLen
 	// A tile of pad channels alone filters to no bytes, and a codec has nothing to decode.
 	if size == 0 {
 		return []byte{}, nil
